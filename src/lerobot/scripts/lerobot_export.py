@@ -1,0 +1,164 @@
+#!/usr/bin/env python
+
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Compile a trained policy into a bundle that `lerobot-rollout` runs instead of the PyTorch policy.
+
+Export on the kind of board that will run the policy, then run the bundle with `lerobot-rollout`:
+
+::
+
+    lerobot-export \\
+        --policy.path=outputs/train/act_so101/checkpoints/last/pretrained_model \\
+        --backend.type=executorch_tensorrt
+
+    lerobot-rollout \\
+        --bundle.path=outputs/export/act_executorch_tensorrt \\
+        --robot.type=so101_follower --robot.port=/dev/ttyACM0 \\
+        --robot.cameras="{ front: {type: opencv, index_or_path: 0, width: 640, height: 480, fps: 30}}" \\
+        --duration=30
+
+Before writing the bundle, the export replays its test case through the compiled programs, as rollout
+does before the robot moves, and writes nothing if the actions differ from PyTorch's by more than the
+tolerance.
+
+This process never imports PyTorch. It traces the policy in one process and compiles each part in a process
+of its own (see `lerobot.export.worker`), then checks the bundle in another (`python -m lerobot.bundle`), so
+each step starts with the memory the one before it used given back.
+"""
+
+import json
+import logging
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from collections.abc import Sequence
+from contextlib import suppress
+from pathlib import Path
+from typing import Any, cast
+
+from lerobot.bundle import Bundle, BundleManifest
+from lerobot.utils import init_logging
+from lerobot.utils.import_utils import PLUGIN_DISCOVERY_SUFFIX, parse_plugin_args
+
+logger = logging.getLogger(__name__)
+
+
+def export(args: Sequence[str]) -> None:
+    """Write the bundle the `lerobot-export` command line `args` asks for.
+
+    `args` is the command line, such as `["--policy.path=...", "--backend.type=executorch_tensorrt"]`.
+    """
+    with tempfile.TemporaryDirectory(prefix="lerobot-export-") as requests:
+        work = Path(requests)
+        folders = work / "folders.json"
+        try:
+            traced = _run_step(work, "trace", {"step": "trace", "args": list(args), "folders": str(folders)})
+            if traced is None:
+                # The command line asked for help, which the trace step printed.
+                raise SystemExit(0)
+            folder, output_dir = Path(traced["folder"]), Path(traced["output_dir"])
+            # The trace step loaded these from the command line; a compile step needs the backend's.
+            plugins = [
+                path
+                for key, path in parse_plugin_args(PLUGIN_DISCOVERY_SUFFIX, args).items()
+                if key.startswith("backend.")
+            ]
+            manifest = BundleManifest.from_dict(traced["manifest"])
+            for name, files in manifest.programs.items():
+                request = {
+                    "step": "compile",
+                    "backend": traced["backend"],
+                    "program": str(Path(traced["traced"]) / f"{name}.pt2"),
+                    "path": str(folder / files.file),
+                    "plugins": plugins,
+                }
+                files.data = cast(dict[str, Any], _run_step(work, f"compile-{name}", request))["data"]
+            shutil.rmtree(traced["traced"])
+            Bundle(folder, manifest).write()
+            logger.info("Checking the bundle")
+            # -P: nothing loads from the current folder, which can hold any .py file.
+            code = subprocess.run(
+                [sys.executable, "-P", "-m", "lerobot.scripts.lerobot_check_bundle", str(folder)]
+            ).returncode
+            if code:
+                reason = f"crashed with {_signal_name(-code)}" if code < 0 else "failed its check (see above)"
+                raise RuntimeError(f"The bundle {reason} on this machine, so it was not written.")
+            # A rename onto an empty folder would replace it without a word, and one onto a link fails.
+            if os.path.lexists(output_dir):
+                raise RuntimeError(
+                    f"{output_dir} was made while the export ran, so the bundle was not written."
+                )
+            folder.rename(output_dir)
+        except BaseException:
+            # The trace step names its folders before it makes any, so one killed while it wrote their names
+            # made none.
+            with suppress(FileNotFoundError, ValueError):
+                _remove_made(json.loads(folders.read_text()))
+            raise
+    logger.info("Wrote %s", output_dir)
+
+
+def _remove_made(folders: dict[str, list[str]]) -> None:
+    """Remove the folders the trace step made beside the output folder, then the parents it made that are empty."""
+    for path in folders["made"]:
+        shutil.rmtree(path, ignore_errors=True)
+    for path in folders["parents"]:
+        # One that holds anything else, such as another export's bundle, stays.
+        with suppress(OSError):
+            Path(path).rmdir()
+
+
+def _run_step(work: Path, name: str, request: dict[str, Any]) -> dict[str, Any] | None:
+    """Run one step of the export in a new process, and return its result, or `None` if it wrote none."""
+    request_file = work / f"{name}.json"
+    result_file = work / f"{name}.result.json"
+    request_file.write_text(json.dumps({**request, "result": str(result_file)}))
+    # -P: nothing loads from the current folder, which can hold any .py file.
+    code = subprocess.run([sys.executable, "-P", "-m", "lerobot.export.worker", str(request_file)]).returncode
+    if code:
+        reason = f"crashed with {_signal_name(-code)}" if code < 0 else "failed (see above)"
+        raise RuntimeError(f"The {name} step {reason}, so the bundle was not written.")
+    return json.loads(result_file.read_text()) if result_file.exists() else None
+
+
+def _signal_name(number: int) -> str:
+    try:
+        return signal.Signals(number).name
+    except ValueError:
+        # Such as a Linux real-time signal, which has no name in Python.
+        return f"signal {number}"
+
+
+def main() -> None:
+    """CLI entry point for `lerobot-export`."""
+    init_logging()
+    # SIGTERM (a `kill`, a timeout, a stopped container) and SIGHUP (a closed terminal or ssh session) would
+    # end this process at once; as an exit each stops the running step and removes the unfinished folders, as
+    # Ctrl-C does. A signal already ignored, such as SIGHUP under nohup, stays ignored. Windows has no SIGHUP.
+    for stop in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+        if stop is not None and signal.getsignal(stop) is not signal.SIG_IGN:
+            signal.signal(stop, lambda number, _: sys.exit(128 + number))
+    try:
+        export(sys.argv[1:])
+    except RuntimeError as error:
+        sys.exit(f"error: {error}")
+
+
+if __name__ == "__main__":
+    main()

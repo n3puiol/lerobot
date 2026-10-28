@@ -86,7 +86,11 @@ from .scores import (
     merge_scores,
     push_scores_to_hub,
 )
-from .storage import register_dataset_reader
+from .storage import (
+    is_bucket_root,
+    load_dataset_metadata,
+    register_dataset_reader,
+)
 from .streaming_dataset import StreamingLeRobotDataset
 from .streaming_sidecar import (
     SIDECAR_REPO_BRANCH,
@@ -176,9 +180,11 @@ __all__ = [
     "get_parquet_file_size_in_mb",
     "get_parquet_num_frames",
     "get_video_duration_in_s",
+    "is_bucket_root",
     "is_view_dependent_style",
     "language_feature_info",
     "list_scores",
+    "load_dataset_metadata",
     "load_episode_scores",
     "load_episodes",
     "load_info",

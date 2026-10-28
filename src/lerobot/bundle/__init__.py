@@ -19,10 +19,31 @@ programs can load these modules without it.
 """
 
 from .engine import BundleEngine
-from .manifest import Bundle, is_bundle
+from .manifest import (
+    ACTIONS_MASK,
+    CONSTANTS,
+    CONTINUOUS_ACTIONS,
+    NOISE,
+    POLICY_CONFIG,
+    TEST_CASE,
+    Bundle,
+    BundleManifest,
+    ProgramFiles,
+    ProgramRun,
+    is_bundle,
+)
 
 __all__ = [
+    "ACTIONS_MASK",
     "Bundle",
     "BundleEngine",
+    "BundleManifest",
+    "CONSTANTS",
+    "CONTINUOUS_ACTIONS",
+    "NOISE",
+    "POLICY_CONFIG",
+    "ProgramFiles",
+    "ProgramRun",
+    "TEST_CASE",
     "is_bundle",
 ]

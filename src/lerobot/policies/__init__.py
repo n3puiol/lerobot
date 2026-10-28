@@ -27,6 +27,7 @@ from .eo1.configuration_eo1 import EO1Config as EO1Config
 from .evo1.configuration_evo1 import Evo1Config as Evo1Config
 from .factory import (
     ProcessorConfigKwargs,
+    get_export_recipe_class,
     get_policy_class,
     has_peft_adapter_config,
     load_pretrained_policy,
@@ -155,5 +156,6 @@ __all__ = [
     "make_cosmos3_libero_pre_post_processors",
     "make_pre_post_processors",
     "load_pretrained_policy",
+    "get_export_recipe_class",
     "make_xvla_libero_pre_post_processors",
 ]
