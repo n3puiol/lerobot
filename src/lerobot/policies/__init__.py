@@ -29,6 +29,7 @@ from .factory import (
     ProcessorConfigKwargs,
     get_policy_class,
     has_peft_adapter_config,
+    load_pretrained_policy,
     make_policy,
     make_policy_config,
     make_pre_post_processors,
@@ -153,5 +154,6 @@ __all__ = [
     "make_policy_config",
     "make_cosmos3_libero_pre_post_processors",
     "make_pre_post_processors",
+    "load_pretrained_policy",
     "make_xvla_libero_pre_post_processors",
 ]
