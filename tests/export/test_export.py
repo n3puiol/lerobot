@@ -626,7 +626,7 @@ def test_a_bundle_keeps_no_absolute_path(tmp_path):
         frame={}, actions=np.zeros((1, 3), np.float32), noise=None, continuous_actions=None
     )
     (tmp_path / "b").mkdir()
-    write_bundle(SimpleNamespace(path=tmp_path / "b"), case, config)
+    write_bundle(SimpleNamespace(path=tmp_path / "b", manifest=SimpleNamespace()), case, config)
     saved = json.loads((tmp_path / "b" / POLICY_CONFIG).read_text())
     assert saved == {
         "pretrained_path": None,
@@ -656,7 +656,7 @@ def test_a_bundle_keeps_arrays_that_are_not_contiguous_or_0d_in_files_others_can
     case = SimpleNamespace(
         frame=frame, actions=np.zeros((1, 3), np.float32), noise=None, continuous_actions=None
     )
-    write_bundle(SimpleNamespace(path=tmp_path), case, config, constants)
+    write_bundle(SimpleNamespace(path=tmp_path, manifest=SimpleNamespace()), case, config, constants)
     np.testing.assert_array_equal(load_file(tmp_path / "test.safetensors")[OBS_STATE], frame[OBS_STATE])
     np.testing.assert_array_equal(load_file(tmp_path / "constants.safetensors")["table"], constants["table"])
     assert load_file(tmp_path / "test.safetensors")["scalar"].shape == ()

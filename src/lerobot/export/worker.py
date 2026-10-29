@@ -31,7 +31,15 @@ from typing import Any, cast
 import draccus
 import torch
 
-from lerobot.bundle import NOISE, Bundle, BundleManifest, ProgramFiles, ProgramRun, runtime_versions
+from lerobot.bundle import (
+    NOISE,
+    Bundle,
+    BundleManifest,
+    ProgramFiles,
+    ProgramRun,
+    TaskTokens,
+    runtime_versions,
+)
 from lerobot.configs import PreTrainedConfig, parser
 from lerobot.policies import get_export_recipe_class
 from lerobot.utils import init_logging, register_third_party_plugins
@@ -145,6 +153,7 @@ def _trace(cfg: ExportConfig, request: dict[str, Any]) -> dict[str, Any]:
         torch.export.save(torch.export.export(draw, ()), traced / f"{NOISE}.pt2")
         programs[NOISE] = ProgramFiles(f"{NOISE}{cfg.backend.file_suffix}")
         runs = [ProgramRun(NOISE, NOISE, [], [NOISE]), *runs]
+    task_tokens = plan.task_tokens
     manifest = BundleManifest(
         backend=cfg.backend.type,
         runtime=cfg.backend.runtime,
@@ -152,6 +161,9 @@ def _trace(cfg: ExportConfig, request: dict[str, Any]) -> dict[str, Any]:
         runtime_options=cfg.backend.runtime_options,
         programs=programs,
         runs=runs,
+        task_tokens=None
+        if task_tokens is None
+        else TaskTokens(task_tokens.prompt_ops, task_tokens.max_tokens),
         noise_shape=None if test_case.noise is None else list(test_case.noise.shape),
         task=recipe.task,
         action_names=_robot_action_names(getattr(recipe.config, "action_feature_names", None)),
@@ -161,7 +173,7 @@ def _trace(cfg: ExportConfig, request: dict[str, Any]) -> dict[str, Any]:
         runtime_versions=runtime_versions(cfg.backend.runtime_modules),
         exact_runtime_modules=list(cfg.backend.exact_runtime_modules),
     )
-    write_bundle(Bundle(folder, manifest), test_case, recipe.config, plan.constants)
+    write_bundle(Bundle(folder, manifest), test_case, recipe.config, plan.constants, task_tokens)
     return {
         "folder": str(folder),
         "output_dir": str(output_dir),
