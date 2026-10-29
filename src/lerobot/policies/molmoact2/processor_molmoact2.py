@@ -138,10 +138,11 @@ if TYPE_CHECKING or _transformers_available:
     from transformers import Qwen2Tokenizer
 
     from .molmoact2_hf_model.image_processing_molmoact2 import MolmoAct2ImageProcessor
-    from .molmoact2_hf_model.processing_molmoact2 import MolmoAct2Processor
+    from .molmoact2_hf_model.processing_molmoact2 import IMAGE_TOKENS, MolmoAct2Processor
     from .molmoact2_hf_model.video_processing_molmoact2 import MolmoAct2VideoProcessor
 else:
     Qwen2Tokenizer = None
+    IMAGE_TOKENS = None
     MolmoAct2ImageProcessor = None
     MolmoAct2Processor = None
     MolmoAct2VideoProcessor = None
@@ -990,6 +991,9 @@ class MolmoAct2PackInputsProcessorStep(ProcessorStep):
                 add_control_tokens=self.add_control_tokens,
                 num_images=len(images),
             )
+            # Only the images may add these tokens, and a compiled program may not check their count.
+            if any(token in prompt for token in IMAGE_TOKENS):
+                raise ValueError(f"MolmoAct2 text cannot contain image tokens such as <im_patch>: {prompt!r}")
             prompt_texts.append(prompt)
             if build_action_labels and action is not None:
                 if self.action_processor is None:

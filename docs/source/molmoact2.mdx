@@ -504,6 +504,62 @@ calibration change.
 
 </Tip>
 
+## Exporting With torch.export
+
+Continuous inference for one example, images included, can be exported with
+`torch.export`, for example to run it with ExecuTorch or Torch-TensorRT. Wrap
+`policy.predict_action_chunk` in a module that takes the flow matching noise as
+an input, and export it with `strict=False`:
+
+```python
+class PredictActionChunk(torch.nn.Module):
+    def __init__(self, policy):
+        super().__init__()
+        self.policy = policy
+
+    def forward(self, batch, noise):
+        return self.policy.predict_action_chunk(batch, noise=noise)
+
+
+policy.eval()
+program = torch.export.export(PredictActionChunk(policy), (batch, noise), strict=False)
+```
+
+- `batch` holds these outputs of the policy preprocessor for one example:
+  `input_ids`, `attention_mask`, `position_ids`, `token_type_ids`,
+  `pixel_values`, `image_token_pooling`, `image_grids`, `image_num_crops` and
+  `action_dim_is_pad`. Leave none out: without `pixel_values`,
+  `attention_mask`, `position_ids`, `token_type_ids` or `action_dim_is_pad`,
+  the program exports and runs without an error, but its actions can differ from
+  what the policy returns for the full processor output.
+- `noise` has the shape `(1, chunk_size, expected_max_action_dim)`. ExecuTorch
+  needs this input. Without it, the program draws new noise on every call, and
+  with `per_episode_seed=True` export raises an error, because the program could
+  not reseed after `policy.reset()`.
+- Like `predict_action_chunk`, the program returns normalized actions. Run the
+  policy postprocessor on them before they reach the robot.
+- The program only accepts inputs with the shapes of the example: the same
+  prompt length and the same number of images and crops. Export again for other
+  shapes.
+- Only continuous inference for one example, with images, is covered. Strict
+  export, batches of several examples, discrete inference, video inputs and RTC
+  (real-time chunking) are not.
+- On PyTorch 2.15 and earlier, `torch.export.load` cannot read the saved program
+  because of its autocast regions. Save `program.run_decompositions({})` instead.
+- Decomposing can change the actions of a `bfloat16` policy on the CPU.
+  ExecuTorch and Torch-TensorRT also decompose the program when they lower it, so
+  check the saved or lowered program against eager inference before you use it.
+- For ExecuTorch 1.6, export a policy loaded with `policy.dtype=float32`. Its
+  `to_edge` rejects the layer norms of the default `bfloat16` policy, which have
+  bfloat16 inputs and float32 weights.
+- The program checks the image inputs (token counts, crop counts, pooling rows)
+  with runtime asserts. ExecuTorch and Torch-TensorRT drop them, so there
+  mismatched inputs give wrong actions without an error. The policy preprocessor
+  always returns matching inputs: it rejects a task that contains an image token
+  such as `<im_patch>`.
+- Export on the device that runs the program. After `move_to_device_pass`, a
+  failed assert on CUDA breaks every later CUDA call in the process.
+
 ## Differences From the Original Implementation
 
 This LeRobot port is intended to match MolmoAct2 behavior while using LeRobot's
