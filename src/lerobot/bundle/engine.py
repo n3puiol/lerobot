@@ -1,0 +1,304 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Run a bundle written by `lerobot-export`: its programs, its test case, and the check of the robot.
+
+Like the rest of `lerobot.bundle`, this imports no PyTorch.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections import deque
+from collections.abc import Mapping
+from threading import Event
+from typing import Any, cast
+
+import numpy as np
+from safetensors.numpy import load_file
+
+from lerobot.utils.constants import ACTION
+
+from .manifest import ACTIONS_MASK, CONSTANTS, CONTINUOUS_ACTIONS, NOISE, TEST_CASE, Bundle, BundleManifest
+from .runtime import prepare_runtime
+
+logger = logging.getLogger(__name__)
+
+
+class BundleEngine:
+    """Inline inference with a bundle: one run of its programs per action chunk.
+
+    It plays the chunk one action per call, as [`SyncInferenceEngine`] plays the PyTorch policy's action
+    queue. Before it runs, it replays the bundle's test case and refuses to start if the actions differ
+    from the ones PyTorch computed by more than the bundle's tolerance. It is an
+    [`~lerobot.utils.action_dispatch.ActionSource`], so a control loop dispatches its actions with the
+    same helpers as `lerobot-rollout`.
+
+    Args:
+        bundle (`Bundle`):
+            The bundle to run.
+        task (`str`, *optional*, defaults to `""`):
+            The task. A bundle exported for one task runs only that task, which is also the default.
+        rename_map (`dict[str, str]`, *optional*):
+            Renames the keys of the robot's frame to the names the bundle's programs take.
+        stop_event (`threading.Event`, *optional*):
+            Once set, no action may reach the robot, even one computed before it was set.
+    """
+
+    def __init__(
+        self,
+        bundle: Bundle,
+        task: str = "",
+        rename_map: dict[str, str] | None = None,
+        stop_event: Event | None = None,
+    ) -> None:
+        """Load the bundle's programs and check them against its test case."""
+        manifest = bundle.manifest
+        self._fixed_task = manifest.task
+        task = task or self._fixed_task or ""
+        self._check_task(task)
+        self._task = task
+        self._stop = stop_event or Event()
+        self._constants = load_file(bundle.path / CONSTANTS) if (bundle.path / CONSTANTS).is_file() else {}
+        self._noise_shape = manifest.noise_shape
+        self._action_names = manifest.action_names
+        self._scale = np.asarray(manifest.action_scale, dtype=np.float32)
+        if not (np.isfinite(self._scale) & (self._scale > 0)).all():
+            raise ValueError(
+                f"The bundle's action scale {manifest.action_scale} does not fit in 32-bit floats above 0. "
+                "Export the policy again."
+            )
+        self._rename = rename_map or {}
+        self._actions: deque[np.ndarray] = deque()
+        case = load_file(bundle.path / TEST_CASE)
+        expected = case.pop(ACTION, None)
+        expected_continuous = case.pop(CONTINUOUS_ACTIONS, None)
+        mask = case.pop(ACTIONS_MASK, None)
+        noise = case.pop(NOISE, None)
+        self._frame_dtypes = {name: value.dtype for name, value in case.items()}
+        if (
+            expected is None
+            or expected.ndim != 2
+            or expected.shape[0] == 0
+            or expected.shape[1] != len(self._scale)
+            or not np.isfinite(expected).all()
+        ):
+            raise ValueError(
+                "The bundle's test case holds no valid expected actions: finite numbers shaped "
+                f"[execution_steps, {len(self._scale)}]. Export the policy again."
+            )
+        if (expected_continuous is None) != (mask is None) or (
+            expected_continuous is not None
+            and (expected_continuous.shape != expected.shape or mask.shape != expected.shape)
+        ):
+            raise ValueError(
+                "The bundle's test case holds continuous actions and their mask that do not fit its expected "
+                "actions. Export the policy again."
+            )
+        expected_noise = None if manifest.noise_shape is None else tuple(manifest.noise_shape)
+        if (None if noise is None else noise.shape) != expected_noise:
+            raise ValueError(
+                f"The bundle's test case holds noise shaped {None if noise is None else noise.shape}, but its "
+                f"programs take noise shaped {expected_noise}. Export the policy again."
+            )
+        self._frame_spec = {name: value.shape for name, value in case.items()}
+        _check_dataflow(
+            manifest, list(self._frame_spec), list(self._constants), manifest.noise_shape is not None
+        )
+        runtime = prepare_runtime(manifest.runtime, manifest.runtime_imports, folder=bundle.path)
+        programs = {
+            name: runtime.load(
+                bundle.path / files.file, None if files.data is None else bundle.path / files.data
+            )
+            for name, files in manifest.programs.items()
+        }
+        self._runs = [(run, programs[run.program]) for run in manifest.runs]
+        self._check(case, noise, expected, expected_continuous, mask, manifest.tolerance)
+        logger.info("Bundle loaded from %s (backend %s)", bundle.path, manifest.backend)
+
+    def check_frame(self, frame: Mapping[str, np.ndarray]) -> None:
+        """Refuse a robot frame whose values have other dtypes than the bundle's programs take.
+
+        A robot names the shape of each camera, which `check_robot` compares, but not its dtype, so this
+        checks a frame the robot sent.
+
+        Args:
+            frame (`Mapping[str, np.ndarray]`):
+                A frame of the robot, before `rename_map`.
+        """
+        renamed = {self._rename.get(name, name): np.asarray(value) for name, value in frame.items()}
+        if problems := [
+            f"{name} as {dtype} (the robot gives {renamed[name].dtype})"
+            for name, dtype in self._frame_dtypes.items()
+            if renamed[name].dtype != dtype
+        ]:
+            raise ValueError(
+                f"The robot's frame does not match the exported policy, which takes {'; '.join(problems)}."
+            )
+
+    def check_robot(self, observation_shapes: Mapping[str, tuple[int, ...]], action_names: list[str]) -> None:
+        """Refuse a robot whose frame or actions differ from what the bundle takes.
+
+        Args:
+            observation_shapes (`Mapping[str, tuple[int, ...]]`):
+                The shape of each key of the robot's frame, before `rename_map`.
+            action_names (`list[str]`):
+                The robot's action components, in the order the actions are sent.
+        """
+        renamed = [self._rename.get(name, name) for name in observation_shapes]
+        if collisions := sorted({name for name in renamed if renamed.count(name) > 1}):
+            raise ValueError(
+                f"--rename_map gives several of the robot's observations the name {collisions}; each name "
+                "must come from one observation."
+            )
+        shapes = dict(zip(renamed, map(tuple, observation_shapes.values()), strict=True))
+        problems = [
+            f"{name} {shape} (the robot gives {shapes.get(name)})"
+            for name, shape in self._frame_spec.items()
+            if shapes.get(name) != shape
+        ]
+        missing = any(name not in shapes for name in self._frame_spec)
+        hint = " Use --rename_map to map the robot's names to the bundle's." if missing else ""
+        if self._action_names is not None and list(action_names) != self._action_names:
+            problems.append(f"the actions {self._action_names} (the robot takes {list(action_names)})")
+        elif len(action_names) != len(self._scale):
+            problems.append(f"{len(self._scale)} action components (the robot takes {len(action_names)})")
+        if problems:
+            raise ValueError(
+                f"The robot does not match the exported policy, which takes {'; '.join(problems)}.{hint}"
+            )
+
+    def _run_chunk(self, frame: Mapping[str, np.ndarray], noise: np.ndarray | None = None) -> np.ndarray:
+        values: dict[str, Any] = {**self._constants, **{name: frame[name] for name in self._frame_spec}}
+        if self._noise_shape is not None:
+            values[NOISE] = (
+                np.random.standard_normal(self._noise_shape).astype(np.float32) if noise is None else noise
+            )
+        for run, program in self._runs:
+            values.update(zip(run.outputs, program(*(values[name] for name in run.inputs)), strict=True))
+        actions = self._runs[-1][1].to_numpy(values[ACTION])
+        if actions.ndim != 2 or actions.shape[0] == 0 or actions.shape[1] != len(self._scale):
+            raise RuntimeError(
+                f"The exported policy returned actions shaped {actions.shape}, not [execution_steps, {len(self._scale)}]; "
+                "they were not sent."
+            )
+        if not np.isfinite(actions).all():
+            raise RuntimeError("The exported policy returned NaN or infinite actions; they were not sent.")
+        return actions
+
+    def _check(
+        self,
+        frame: dict,
+        noise: np.ndarray | None,
+        expected: np.ndarray,
+        expected_continuous: np.ndarray | None,
+        mask: np.ndarray | None,
+        tolerance: float,
+    ) -> None:
+        actual = self._run_chunk(frame, noise)
+        if actual.shape != expected.shape:
+            raise RuntimeError(
+                f"The exported policy returns actions shaped {actual.shape}, but its test case expects "
+                f"{expected.shape}. Export it again."
+            )
+        error = action_difference(actual, expected, self._scale, expected_continuous, mask)
+        logger.info("Bundle test case: largest difference %.2e (tolerance %g)", error, tolerance)
+        if not np.isfinite(error) or error > tolerance:
+            raise RuntimeError(
+                f"The exported policy does not reproduce its test case ({error:.2e} > {tolerance}). "
+                "Export it again on this device."
+            )
+
+    def _check_task(self, task: str) -> None:
+        if self._fixed_task is not None and task != self._fixed_task:
+            raise ValueError(
+                f"This exported policy runs only the task it was exported for, {self._fixed_task!r}, "
+                f"not {task!r}. Export it again for the new task."
+            )
+
+    @property
+    def task(self) -> str:
+        """The task the programs run, set when the bundle loads."""
+        return self._task
+
+    def dispatch_allowed(self) -> bool:
+        """Whether an action may reach the robot: until the stop event is set."""
+        return not self._stop.is_set()
+
+    def acknowledge_hold(self) -> None:
+        """Inline inference has no worker waiting for the hold."""
+
+    def record_dispatch(self) -> None:
+        """Inline inference has nothing to do when an action reaches the robot."""
+
+    def reset(self) -> None:
+        """Drop the queued actions."""
+        self._actions.clear()
+
+    def get_action(self, obs_frame: dict | None) -> np.ndarray | None:
+        """The next action of the chunk, running the programs when the chunk is used up.
+
+        `None` while there is no frame, as for any [`~utils.action_dispatch.ActionSource`].
+        """
+        if obs_frame is None:
+            return None
+        if not self._actions:
+            self._actions.extend(
+                self._run_chunk({self._rename.get(name, name): value for name, value in obs_frame.items()})
+            )
+        return self._actions.popleft()
+
+
+def action_difference(
+    actions: np.ndarray,
+    expected: np.ndarray,
+    scale: np.ndarray,
+    expected_continuous: np.ndarray | None = None,
+    mask: np.ndarray | None = None,
+) -> float:
+    """The largest difference of `actions` from `expected`, in units of `scale`.
+
+    For a policy that thresholds an action, such as a LIBERO gripper to -1 or 1, `expected_continuous` holds the
+    expected actions without the thresholds. An action a threshold set is compared only where `mask` holds, where
+    the policy's continuous value is at least the tolerance away from the threshold, so any flip of a clear
+    decision fails while a value that rounding alone can put on either side does not count. Every other action is
+    compared, as played.
+    """
+    difference = np.abs(actions - expected) / scale
+    if expected_continuous is not None:
+        difference = difference[(expected == expected_continuous) | cast(np.ndarray, mask)]
+    return float(np.concatenate(([0.0], difference.ravel())).max())
+
+
+def _check_dataflow(manifest: BundleManifest, frame: list[str], constants: list[str], noise: bool) -> None:
+    """Refuse, before any program loads, runs that read a value nothing gives them or write a constant."""
+    if clashes := sorted(set(constants) & {*frame, NOISE}):
+        raise ValueError(
+            f"The bundle's constants {clashes} have the name of a value the frame, the task or the noise "
+            "gives. Export the policy again."
+        )
+    available = {*frame, *constants, *([NOISE] if noise else [])}
+    for run in manifest.runs:
+        if shadowed := sorted(set(run.outputs) & set(constants)):
+            raise ValueError(
+                f"The bundle's run {run.name!r} writes the constants {shadowed}. Export the policy again."
+            )
+        if missing := [name for name in run.inputs if name not in available]:
+            raise ValueError(
+                f"The bundle's run {run.name!r} reads {missing}, which neither the frame, the noise, the "
+                "constants nor an earlier run gives. Export the policy again."
+            )
+        available.update(run.outputs)
+    if ACTION not in manifest.runs[-1].outputs:
+        raise ValueError(f"The bundle's last run, {manifest.runs[-1].name!r}, gives no {ACTION!r}.")
