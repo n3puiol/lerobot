@@ -18,6 +18,8 @@ Each bundle is played next to the PyTorch policy in `lerobot-rollout`'s engines,
 same random draws, for more ticks than one chunk, so both the history and the noise are exercised.
 """
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -35,7 +37,8 @@ from lerobot.policies import make_pre_post_processors
 from lerobot.policies.common.export_history import HistoryChunkRecipe
 from lerobot.policies.factory import get_policy_class
 from lerobot.scripts.lerobot_export import export
-from lerobot.utils.constants import ACTION, OBS_STATE
+from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_STATE
+from lerobot.utils.import_utils import is_package_available
 from tests.export import torch_backend  # noqa: F401  # registers torch_test for the in-process trace step
 from tests.export.backends import BACKENDS as EXECUTORCH_BACKENDS, GPU_BACKENDS
 from tests.export.plugins import use_plugins
@@ -61,7 +64,7 @@ def _min_max(size: int) -> dict[str, torch.Tensor]:
     return {"min": torch.full((size,), -2.0), "max": torch.full((size,), 3.0)}
 
 
-def vqbet_checkpoint(path, actions: int = 2) -> None:
+def vqbet_checkpoint(path, actions: int = 2, **changes) -> None:
     from lerobot.policies.vqbet.configuration_vqbet import VQBeTConfig
 
     config = VQBeTConfig(
@@ -88,8 +91,42 @@ def vqbet_checkpoint(path, actions: int = 2) -> None:
         # Spread the code probabilities, so that the draws, not the logits, pick the codes.
         bet_softmax_temperature=10.0,
         device="cpu",
+        **changes,
     )
     stats = {OBS_STATE: _min_max(2), ACTION: _min_max(actions)}
+    _save(config, stats, path)
+
+
+def diffusion_checkpoint(path, **sampler) -> None:
+    from lerobot.policies.diffusion.configuration_diffusion import DiffusionConfig
+
+    config = DiffusionConfig(
+        input_features={
+            IMAGE: PolicyFeature(type=FeatureType.VISUAL, shape=(3, *FRAME)),
+            OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(2,)),
+        },
+        output_features={ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(2,))},
+        n_obs_steps=3,
+        horizon=8,
+        n_action_steps=4,
+        drop_n_last_frames=2,
+        crop_shape=CROP,
+        pretrained_backbone_weights=None,
+        use_group_norm=True,
+        spatial_softmax_num_keypoints=8,
+        down_dims=(16, 32),
+        kernel_size=3,
+        n_groups=4,
+        diffusion_step_embed_dim=16,
+        num_train_timesteps=10,
+        device="cpu",
+        **sampler,
+    )
+    stats = {
+        IMAGE: {"mean": torch.full((3, 1, 1), 0.5), "std": torch.full((3, 1, 1), 0.2)},
+        OBS_STATE: _min_max(2),
+        ACTION: _min_max(2),
+    }
     _save(config, stats, path)
 
 
@@ -100,7 +137,32 @@ def _save(config, stats, path) -> None:
         processor.save_pretrained(path)
 
 
-CHECKPOINTS = {"vqbet": vqbet_checkpoint}
+@dataclass
+class Checkpoint:
+    """A tiny checkpoint that `save` writes into a folder, and the `programs` its bundle holds, if checked."""
+
+    save: Callable[[Path], object]
+    programs: list[str] | None = None
+    marks: tuple[pytest.MarkDecorator, ...] = ()
+
+
+# Diffusion Policy and Multi-Task DiT sample with the schedulers of diffusers, an optional package.
+DIFFUSERS = pytest.mark.skipif(not is_package_available("diffusers"), reason="diffusers not installed")
+CHECKPOINTS = {
+    "vqbet": Checkpoint(vqbet_checkpoint),
+    # Two code draws from one noise input, the second picked from the first.
+    "vqbet_sequential": Checkpoint(lambda path: vqbet_checkpoint(path, sequentially_select=True)),
+    "diffusion": Checkpoint(
+        diffusion_checkpoint, programs=["actions", "encoder", "step"], marks=(DIFFUSERS,)
+    ),
+    "diffusion_ddim": Checkpoint(
+        lambda path: diffusion_checkpoint(
+            path, noise_scheduler_type="DDIM", prediction_type="sample", num_inference_steps=5
+        ),
+        programs=["actions", "encoder", "step"],
+        marks=(DIFFUSERS,),
+    ),
+}
 
 
 def play(path: Path, bundle: Bundle, monkeypatch) -> list[float]:
@@ -147,11 +209,15 @@ def play(path: Path, bundle: Bundle, monkeypatch) -> list[float]:
 
 @pytest.mark.parametrize(
     ("name", "backend"),
-    [pytest.param(name, backend, marks=BACKENDS[backend]) for name in CHECKPOINTS for backend in BACKENDS],
+    [
+        pytest.param(name, backend, marks=[*checkpoint.marks, *BACKENDS[backend]])
+        for name, checkpoint in CHECKPOINTS.items()
+        for backend in BACKENDS
+    ],
 )
 def test_bundle_plays_like_the_pytorch_policy_over_many_ticks(name, backend, tmp_path, monkeypatch):
-    path = tmp_path / "checkpoint"
-    CHECKPOINTS[name](path)
+    checkpoint, path = CHECKPOINTS[name], tmp_path / "checkpoint"
+    checkpoint.save(path)
     use_plugins(monkeypatch, "torch_backend")
     export([f"--backend.type={backend}", f"--policy.path={path}", f"--output_dir={tmp_path / 'b'}"])
     bundle = Bundle.read(tmp_path / "b")
@@ -160,8 +226,47 @@ def test_bundle_plays_like_the_pytorch_policy_over_many_ticks(name, backend, tmp
         # test case, made with the recorded noise, is the comparison.
         assert bundle.manifest.runs[0] == ProgramRun(NOISE, NOISE, [], [NOISE])
         return
+    if checkpoint.programs is not None:
+        assert sorted(bundle.manifest.programs) == checkpoint.programs
     # A compiled backend sums in another order than PyTorch, so hold it to the tolerance the bundle was checked with.
     assert max(play(path, bundle, monkeypatch)) <= bundle.manifest.tolerance
+
+
+def test_a_schedule_without_diffusers_asks_for_its_extra(monkeypatch):
+    from lerobot.policies.common.export_denoising import scheduler_schedule
+    from lerobot.utils import import_utils
+
+    monkeypatch.setitem(import_utils._require_package_cache, "diffusers", False)
+    with pytest.raises(ImportError, match=r"lerobot\[diffusion\]"):
+        scheduler_schedule(None)
+
+
+@DIFFUSERS
+def test_the_diffusion_encoder_holds_only_the_image_encoder(tmp_path):
+    from lerobot.policies.diffusion.export_diffusion import _GlobalConditioning
+
+    diffusion_checkpoint(tmp_path)
+    encoder = _GlobalConditioning(get_policy_class("diffusion").from_pretrained(tmp_path))
+    assert {name.split(".")[1] for name, _ in encoder.named_parameters()} == {"diffusion__rgb_encoder"}
+
+
+@DIFFUSERS
+def test_the_diffusion_encoder_of_a_policy_without_cameras_holds_no_weights():
+    from lerobot.policies.diffusion.configuration_diffusion import DiffusionConfig
+    from lerobot.policies.diffusion.export_diffusion import _GlobalConditioning
+    from lerobot.policies.diffusion.modeling_diffusion import DiffusionPolicy
+
+    config = DiffusionConfig(
+        input_features={
+            OBS_ENV_STATE: PolicyFeature(type=FeatureType.ENV, shape=(4,)),
+            OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(2,)),
+        },
+        output_features={ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(2,))},
+        down_dims=(16, 32),
+        n_groups=4,
+        device="cpu",
+    )
+    assert not list(_GlobalConditioning(DiffusionPolicy(config)).parameters())
 
 
 # In normalized action units: how far a chain of parts drifted from its policy on a Jetson Thor GPU, and ten
