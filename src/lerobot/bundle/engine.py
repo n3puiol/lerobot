@@ -70,7 +70,7 @@ class BundleEngine:
         self._check_task(task)
         self._task = task
         self._stop = stop_event or Event()
-        self._constants = load_file(bundle.path / CONSTANTS) if (bundle.path / CONSTANTS).is_file() else {}
+        constants = load_file(bundle.path / CONSTANTS) if (bundle.path / CONSTANTS).is_file() else {}
         self._noise_shape = manifest.noise_shape
         self._action_names = manifest.action_names
         self._scale = np.asarray(manifest.action_scale, dtype=np.float32)
@@ -113,9 +113,7 @@ class BundleEngine:
                 f"programs take noise shaped {expected_noise}. Export the policy again."
             )
         self._frame_spec = {name: value.shape for name, value in case.items()}
-        _check_dataflow(
-            manifest, list(self._frame_spec), list(self._constants), manifest.noise_shape is not None
-        )
+        _check_dataflow(manifest, list(self._frame_spec), list(constants), manifest.noise_shape is not None)
         runtime = prepare_runtime(manifest.runtime, manifest.runtime_imports, folder=bundle.path)
         programs = {
             name: runtime.load(
@@ -124,6 +122,15 @@ class BundleEngine:
             for name, files in manifest.programs.items()
         }
         self._runs = [(run, programs[run.program]) for run in manifest.runs]
+        # Each run gets the constants once, where its program reads them, rather than a copy on every chunk.
+        self._placed = [
+            {
+                index: program.place(index, constants[name])
+                for index, name in enumerate(run.inputs)
+                if name in constants
+            }
+            for run, program in self._runs
+        ]
         self._check(case, noise, expected, expected_continuous, mask, manifest.tolerance)
         logger.info("Bundle loaded from %s (backend %s)", bundle.path, manifest.backend)
 
@@ -180,13 +187,22 @@ class BundleEngine:
             )
 
     def _run_chunk(self, frame: Mapping[str, np.ndarray], noise: np.ndarray | None = None) -> np.ndarray:
-        values: dict[str, Any] = {**self._constants, **{name: frame[name] for name in self._frame_spec}}
+        values: dict[str, Any] = {name: frame[name] for name in self._frame_spec}
         if self._noise_shape is not None:
             values[NOISE] = (
                 np.random.standard_normal(self._noise_shape).astype(np.float32) if noise is None else noise
             )
-        for run, program in self._runs:
-            values.update(zip(run.outputs, program(*(values[name] for name in run.inputs)), strict=True))
+        for (run, program), placed in zip(self._runs, self._placed, strict=True):
+            inputs = []
+            for index, name in enumerate(run.inputs):
+                if index in placed:
+                    inputs.append(placed[index])
+                    continue
+                if isinstance(values[name], np.ndarray):
+                    # Placed once per chunk; a later run that reads it on the same device gets this copy.
+                    values[name] = program.place(index, values[name])
+                inputs.append(values[name])
+            values.update(zip(run.outputs, program(*inputs), strict=True))
         actions = self._runs[-1][1].to_numpy(values[ACTION])
         if actions.ndim != 2 or actions.shape[0] == 0 or actions.shape[1] != len(self._scale):
             raise RuntimeError(
