@@ -47,6 +47,10 @@ from .manifest import (
 from .target import cuda_gpus, runtime_versions
 from .task_tokens import clean, tokenize
 
+# NOTE: `main` of lerobot.bundle.rollout (the `lerobot-rollout --bundle.path` command) is intentionally NOT
+# re-exported here: that module loads every robot driver and camera config.
+# Import it from the module: ``from lerobot.bundle.rollout import main``
+
 __all__ = [
     "ACTIONS_MASK",
     "ACTION_TOKENIZER",
