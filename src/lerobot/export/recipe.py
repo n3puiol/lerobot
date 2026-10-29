@@ -454,25 +454,44 @@ class ActionChunkRecipe(ExportRecipe):
             self.task,
             self._steps,
         )
-        frame, noise = random_frame(self._features, self._generator), self._random_noise()
-        for case_frame, case_noise, expected in (
-            (self._case.frame, self._case.noise, self._case.actions),
-            (frame, noise, self._reference(frame, noise)),
-        ):
-            with torch.no_grad():
-                actions = module(*self._inputs(case_frame, case_noise)).cpu().numpy()
-            if not np.array_equal(actions, expected):
-                raise ValueError(
-                    f"The {self.policy.config.type} policy computes something else as one module than it "
-                    "does in lerobot-rollout, for example because a preprocessor step reads the frame in "
-                    "Python. It needs its own export recipe."
-                )
+        self._check_chain(module)
         inputs = [*self._features, *([NOISE] if self._noise_shape else [])]
-        yield Part("model", module, self._inputs(self._case.frame, self._case.noise), inputs, [ACTION])
+        yield Part(
+            "model",
+            module,
+            self._inputs(self._case.frame, self._case.noise),
+            inputs,
+            module.postprocess.outputs,
+        )
 
     def test_case(self) -> TestCase:
         """The random frame and noise, and the actions PyTorch computes for them as `lerobot-rollout` does."""
         return self._case
+
+    def _check_chain(self, run: Callable[..., Tensor]) -> None:
+        """Refuse a program, or a chain of parts, whose actions differ from the ones lerobot-rollout plays.
+
+        `run` runs the program or the chain on the program's inputs. It is checked on the test case and on another
+        random frame.
+        """
+        frame, noise = random_frame(self._features, self._generator), self._random_noise()
+        pipelines = action_pipelines(self.postprocessor)
+        for case_frame, case_noise, expected in (
+            (self._case.frame, self._case.noise, [self._case.actions, self._case.continuous_actions]),
+            (frame, noise, [self._reference(frame, noise, pipeline) for pipeline in pipelines]),
+        ):
+            with torch.no_grad():
+                outputs = run(*self._inputs(case_frame, case_noise))
+            outputs = outputs if isinstance(outputs, tuple) else (outputs,)
+            actions, continuous = (*(output.cpu().numpy() for output in outputs), None)[:2]
+            if not np.array_equal(actions, expected[0]) or (
+                continuous is not None and not np.array_equal(continuous, expected[1])
+            ):
+                raise ValueError(
+                    f"The {self.policy.config.type} policy computes something else as exported programs than "
+                    "it does in lerobot-rollout, for example because a preprocessor step reads the frame in "
+                    "Python, so it cannot be exported this way."
+                )
 
     def predict_chunk(self, policy: PreTrainedPolicy, batch: dict[str, Any], noise: Tensor | None) -> Tensor:
         """The `[1, chunk, action]` chunk the policy predicts for a preprocessed batch, as rollout gets it.
