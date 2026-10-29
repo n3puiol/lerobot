@@ -40,6 +40,7 @@ from .manifest import (
     is_bundle,
 )
 from .target import cuda_gpus, runtime_versions
+from .task_tokens import clean, tokenize
 
 __all__ = [
     "ACTIONS_MASK",
@@ -60,7 +61,9 @@ __all__ = [
     "TOKENIZER",
     "Target",
     "TaskTokens",
+    "clean",
     "cuda_gpus",
     "is_bundle",
     "runtime_versions",
+    "tokenize",
 ]

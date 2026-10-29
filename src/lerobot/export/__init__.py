@@ -18,9 +18,50 @@ A recipe turns the policy into parts, a backend compiles each part into a progra
 holds the files with a manifest and a test case. The run side lives in [`lerobot.bundle`].
 """
 
-from .recipe import ActionChunkRecipe, ExportRecipe
+from .configs import ExportConfig
+from .recipe import (
+    BFLOAT16_TOLERANCE,
+    FLOAT32_TOLERANCE,
+    ActionChunkRecipe,
+    ChunkActions,
+    ExportRecipe,
+    Part,
+    RunPlan,
+    TaskTokenData,
+    TestCase,
+    export_task,
+    frame_shapes,
+    load_processors,
+    measure_action_scale,
+    preprocessor_renames,
+    random_frame,
+    refuse_peft_adapter,
+    repeated_runs,
+    split_absolute_step,
+    to_policy_input,
+    whole_policy_fits,
+)
 
 __all__ = [
     "ActionChunkRecipe",
+    "BFLOAT16_TOLERANCE",
+    "ChunkActions",
+    "ExportConfig",
     "ExportRecipe",
+    "FLOAT32_TOLERANCE",
+    "Part",
+    "RunPlan",
+    "TaskTokenData",
+    "TestCase",
+    "export_task",
+    "frame_shapes",
+    "load_processors",
+    "measure_action_scale",
+    "preprocessor_renames",
+    "random_frame",
+    "refuse_peft_adapter",
+    "repeated_runs",
+    "split_absolute_step",
+    "to_policy_input",
+    "whole_policy_fits",
 ]
