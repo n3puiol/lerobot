@@ -28,6 +28,7 @@ from .recipe import (
     ChunkActions,
     ExportRecipe,
     Part,
+    ReplayDraws,
     RunPlan,
     TaskTokenData,
     TestCase,
@@ -47,6 +48,7 @@ from .recipe import (
     split_absolute_step,
     to_policy_input,
     whole_policy_fits,
+    with_continuous_actions,
 )
 
 __all__ = [
@@ -59,6 +61,7 @@ __all__ = [
     "ExportRecipe",
     "FLOAT32_TOLERANCE",
     "Part",
+    "ReplayDraws",
     "RunPlan",
     "TaskTokenData",
     "TestCase",
@@ -78,4 +81,5 @@ __all__ = [
     "split_absolute_step",
     "to_policy_input",
     "whole_policy_fits",
+    "with_continuous_actions",
 ]

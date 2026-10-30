@@ -18,7 +18,7 @@ Nothing here imports PyTorch, so the `lerobot-export` parent process and a proce
 programs can load these modules without it.
 """
 
-from .engine import BundleEngine
+from .engine import BundleEngine, action_difference
 from .manifest import (
     ACTIONS_MASK,
     CONSTANTS,
@@ -61,6 +61,7 @@ __all__ = [
     "TOKENIZER",
     "Target",
     "TaskTokens",
+    "action_difference",
     "clean",
     "cuda_gpus",
     "is_bundle",
