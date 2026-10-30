@@ -31,7 +31,7 @@ from typing import Any, cast
 import draccus
 import torch
 
-from lerobot.bundle import Bundle, BundleManifest, ProgramFiles, ProgramRun
+from lerobot.bundle import Bundle, BundleManifest, ProgramFiles, ProgramRun, runtime_versions
 from lerobot.configs import PreTrainedConfig, parser
 from lerobot.policies import get_export_recipe_class
 from lerobot.utils import init_logging, register_third_party_plugins
@@ -135,6 +135,9 @@ def _trace(cfg: ExportConfig, request: dict[str, Any]) -> dict[str, Any]:
         action_names=_robot_action_names(getattr(recipe.config, "action_feature_names", None)),
         action_scale=test_case.action_scale.tolist(),
         tolerance=recipe.tolerance,
+        target=cfg.backend.target(),
+        runtime_versions=runtime_versions(cfg.backend.runtime_modules),
+        exact_runtime_modules=list(cfg.backend.exact_runtime_modules),
     )
     write_bundle(Bundle(folder, manifest), test_case, recipe.config, plan.constants)
     return {

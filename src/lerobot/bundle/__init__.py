@@ -30,8 +30,10 @@ from .manifest import (
     BundleManifest,
     ProgramFiles,
     ProgramRun,
+    Target,
     is_bundle,
 )
+from .target import cuda_gpus, runtime_versions
 
 __all__ = [
     "ACTIONS_MASK",
@@ -45,5 +47,8 @@ __all__ = [
     "ProgramFiles",
     "ProgramRun",
     "TEST_CASE",
+    "Target",
+    "cuda_gpus",
     "is_bundle",
+    "runtime_versions",
 ]
