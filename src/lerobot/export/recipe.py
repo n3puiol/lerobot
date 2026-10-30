@@ -63,6 +63,7 @@ _IMAGE_CELLS = (6, 8)
 # Two tasks whose first words differ, so they stay different when a tokenizer cuts them short.
 _PROBE_TASKS = ("pick up the red cube", "stop")
 _RANDOM_NORMAL = {torch.randn, torch.randn_like, torch.normal, Tensor.normal_}
+_MULTINOMIAL = {torch.multinomial, Tensor.multinomial}
 
 
 @dataclass
@@ -375,11 +376,12 @@ class ActionChunkRecipe(ExportRecipe):
         """
         if NOISE not in inspect.signature(self.policy.predict_action_chunk).parameters:
             return None
-        shapes: list[tuple[int, ...]] = []
         self._reset()
-        with torch.no_grad(), _RecordNormalDraws(shapes):
+        with torch.no_grad(), ReplayDraws() as draws:
             self.predict_chunk(self.policy, self.preprocessor(self._observation(frame, self.task)), None)
-        if len(shapes) != 1 or shapes[0][0] != 1:
+        shapes = draws.shapes
+        # A noise with no axis besides the sample's would be one number, which a bundle's arrays cannot hold.
+        if len(shapes) != 1 or len(shapes[0]) < 2 or shapes[0][0] != 1:
             raise ValueError(
                 f"The {self.policy.config.type} policy draws {len(shapes)} random tensors shaped {shapes} for "
                 "one chunk, not one starting noise for one sample. It needs its own export recipe."
@@ -459,18 +461,74 @@ class _ActionChunk(nn.Module):
         return self.postprocess(actions[:, : self.execution_steps])
 
 
-class _RecordNormalDraws(TorchFunctionMode):
-    """Records the shape of every random normal tensor drawn while it is active."""
+class ReplayDraws(TorchFunctionMode):
+    """Makes the random draws of what runs while it is active read a given noise, one draw after another.
 
-    def __init__(self, shapes: list[tuple[int, ...]]) -> None:
+    A compiled program cannot draw random numbers the way PyTorch does, so a policy's randomness becomes the
+    program's `noise` input, which the bundle draws from a standard normal. The k-th draw reads `noise[k]`:
+
+    - a random normal tensor is `noise[k]` itself, or `mean + std * noise[k]` for `torch.normal(mean, std)` and
+      `Tensor.normal_(mean, std)`, which also writes it into its tensor;
+    - a multinomial draw of one category per row is made the way PyTorch makes it, `argmax(p / q)` with `q`
+      exponentially distributed, and takes `q = (a**2 + b**2) / 2` from the two halves of `noise[k]`, shaped
+      `[2, *p.shape]`.
+
+    Without a noise, the draws are made as usual and `shapes` records the shape each would read.
+
+    Args:
+        noise (`Tensor`, *optional*):
+            The draws, stacked on the first axis.
+    """
+
+    def __init__(self, noise: Tensor | None = None) -> None:
+        """Read the draws from `noise`, or make them as usual and record their shapes without one."""
         super().__init__()
-        self.shapes = shapes
+        self.noise = noise
+        self.shapes: list[tuple[int, ...]] = []
 
     def __torch_function__(self, func, types, args=(), kwargs=None):
-        result = func(*args, **(kwargs or {}))
+        """Run `func`, reading it from the noise if it is a random draw."""
+        kwargs = kwargs or {}
+        if func is Tensor.normal_ and self.noise is not None:
+            # Not drawn first: writing into a drawn tensor keeps a random operation ExecuTorch cannot lower.
+            tensor = args[0]
+            mean, std = self._mean_and_std(args[1:], kwargs)
+            return tensor.copy_(mean + std * self._next(tuple(tensor.shape)).to(tensor))
+        if func in _MULTINOMIAL:
+            probs = args[0]
+            if (args[1] if len(args) > 1 else kwargs.get("num_samples")) != 1:
+                raise ValueError("Only a multinomial draw of one category per row can read the noise.")
+            if self.noise is None:
+                self.shapes.append((2, *probs.shape))
+                return func(*args, **kwargs)
+            first, second = self._next((2, *probs.shape))
+            return torch.argmax(probs / ((first * first + second * second) / 2), dim=-1, keepdim=True)
+        result = func(*args, **kwargs)
         if func in _RANDOM_NORMAL:
-            self.shapes.append(tuple(result.shape))
+            if self.noise is None:
+                self.shapes.append(tuple(result.shape))
+            else:
+                result = self._next(tuple(result.shape)).to(result)
+                if func is torch.normal:
+                    mean, std = self._mean_and_std(args, kwargs)
+                    result = mean + std * result
         return result
+
+    @staticmethod
+    def _mean_and_std(args: tuple, kwargs: dict[str, Any]) -> tuple[Any, Any]:
+        """The `mean` and `std` of `torch.normal(*args, **kwargs)` or of `tensor.normal_(*args, **kwargs)`."""
+        given = {"mean": 0.0, "std": 1.0, **dict(zip(("mean", "std"), args, strict=False)), **kwargs}
+        return given["mean"], given["std"]
+
+    def _next(self, shape: tuple[int, ...]) -> Tensor:
+        drawn = len(self.shapes)
+        if self.noise is None or drawn == len(self.noise) or tuple(self.noise.shape[1:]) != shape:
+            raise ValueError(
+                f"Draw {drawn} reads noise shaped {list(shape)}, which the noise "
+                f"{None if self.noise is None else list(self.noise.shape)} does not hold."
+            )
+        self.shapes.append(shape)
+        return self.noise[drawn]
 
 
 def _default_tolerance(policy: PreTrainedPolicy) -> float:
