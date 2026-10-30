@@ -90,6 +90,7 @@ def make_bundle(
     action_names: list[str] | None = None,
     data: str | None = None,
     expected_offset: float = 0.0,
+    history: dict[str, int] | None = None,
     actions_mask: np.ndarray | None = None,
 ) -> Bundle:
     """Write a one-program bundle of `module`, whose test case expects its actions plus `expected_offset`.
@@ -98,13 +99,22 @@ def make_bundle(
     test case of both, with `actions_mask` (all true by default).
 
     With `noise_shape`, the program takes a starting noise after the frame. With `data`, the program names
-    a data file of that name, written beside it.
+    a data file of that name, written beside it. With `history`, each value of `frame` holds the frames of
+    several ticks, and the program takes the last frames of the keys `history` names, as the policies' queues
+    keep them: the first frame repeated until the queue is full.
     """
     folder.mkdir(parents=True)
     case = dict(frame)
+    values = {}
+    for name, value in frame.items():
+        if size := (history or {}).get(name):
+            value = np.stack([value[0]] * max(size - len(value), 0) + list(value[-size:]))
+        elif history:
+            value = value[-1]
+        values[name] = value
     if noise_shape is not None:
-        case[NOISE] = np.random.default_rng(0).standard_normal(noise_shape).astype(np.float32)
-    inputs = tuple(torch.from_numpy(x) for x in case.values())
+        case[NOISE] = values[NOISE] = np.random.default_rng(0).standard_normal(noise_shape).astype(np.float32)
+    inputs = tuple(torch.from_numpy(x) for x in values.values())
     torch.export.save(torch.export.export(module, inputs), folder / "model.pt2")
     if data is not None:
         (folder / data).write_bytes(b"")
@@ -113,20 +123,23 @@ def make_bundle(
     actions, *continuous = (
         o.numpy() + expected_offset for o in (outputs if isinstance(outputs, tuple) else (outputs,))
     )
-    test_case = {**case, ACTION: actions}
+    case[ACTION] = actions
     if continuous:
-        test_case[CONTINUOUS_ACTIONS] = continuous[0]
-        test_case[ACTIONS_MASK] = np.ones(actions.shape, bool) if actions_mask is None else actions_mask
-    save_file(test_case, folder / TEST_CASE)
+        case[CONTINUOUS_ACTIONS] = continuous[0]
+        case[ACTIONS_MASK] = np.ones(actions.shape, bool) if actions_mask is None else actions_mask
+    save_file(case, folder / TEST_CASE)
     manifest = BundleManifest(
         backend="torch_test",
         runtime="torch_test",
         runtime_imports=["tests.export.torch_backend"],
         programs={"model": ProgramFiles("model.pt2", data)},
         runs=[
-            ProgramRun("model", "model", list(case), [ACTION, *([CONTINUOUS_ACTIONS] if continuous else [])])
+            ProgramRun(
+                "model", "model", list(values), [ACTION, *([CONTINUOUS_ACTIONS] if continuous else [])]
+            )
         ],
         noise_shape=None if noise_shape is None else list(noise_shape),
+        history=history or {},
         task=task,
         action_names=action_names,
         action_scale=[1.0] * actions.shape[-1],

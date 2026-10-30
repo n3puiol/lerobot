@@ -169,6 +169,7 @@ def _trace(cfg: ExportConfig, request: dict[str, Any]) -> dict[str, Any]:
         if task_tokens is None
         else TaskTokens(task_tokens.prompt_ops, task_tokens.max_tokens),
         noise_shape=None if test_case.noise is None else list(test_case.noise.shape),
+        history=plan.history,
         task=recipe.task,
         action_names=_robot_action_names(getattr(recipe.config, "action_feature_names", None)),
         action_scale=test_case.action_scale.tolist(),
