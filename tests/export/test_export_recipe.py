@@ -17,6 +17,7 @@
 import logging
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -40,7 +41,7 @@ from lerobot.policies import make_pre_post_processors
 from lerobot.policies.act.configuration_act import ACTConfig
 from lerobot.policies.act.modeling_act import ACTPolicy
 from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig
-from lerobot.processor import PolicyProcessorPipeline, ProcessorStep, TransitionKey
+from lerobot.processor import NormalizerProcessorStep, PolicyProcessorPipeline, ProcessorStep, TransitionKey
 from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
 from tests.export.recipe_config import export_config
 from tests.export.tiny_act import IMAGE, act_config, act_stats
@@ -49,14 +50,17 @@ STATS = act_stats(action_std=(30.0, 3.0, 0.3))
 
 
 def make(
-    policy_class=ACTPolicy, task: str = "", extra_step: ProcessorStep | None = None
+    policy_class=ACTPolicy,
+    task: str = "",
+    extra_step: ProcessorStep | None = None,
+    recipe_class: type[ActionChunkRecipe] = ActionChunkRecipe,
 ) -> ActionChunkRecipe:
     torch.manual_seed(0)
     config = act_config()
     preprocessor, postprocessor = make_pre_post_processors(config, dataset_stats=STATS)
     if extra_step is not None:
         preprocessor.steps.insert(0, extra_step)
-    return ActionChunkRecipe(policy_class(config).eval(), preprocessor, postprocessor, export_config(task))
+    return recipe_class(policy_class(config).eval(), preprocessor, postprocessor, export_config(task))
 
 
 class TaskCodes(ProcessorStep):
@@ -805,3 +809,34 @@ def test_an_export_loads_the_policy_straight_onto_its_device(tmp_path):
     subprocess.run(
         [sys.executable, "-c", LOAD_ON_THE_GPU, str(tmp_path), str(weights)], check=True, timeout=600
     )
+
+
+class EditedStepsRecipe(ActionChunkRecipe):
+    """A recipe whose program runs the saved preprocessor with its steps changed by `edit`."""
+
+    def program_preprocessor(self):
+        return replace(self.preprocessor, steps=self.edit(self.preprocessor.steps))
+
+
+@pytest.mark.parametrize(
+    ("recipe_class", "edit", "error"),
+    [
+        # ACT ignores the task codes the first step makes, so the program computes the same without it.
+        (EditedStepsRecipe, lambda steps: steps[1:], None),
+        (
+            EditedStepsRecipe,
+            lambda steps: [step for step in steps if not isinstance(step, NormalizerProcessorStep)],
+            "computes something else",
+        ),
+    ],
+)
+def test_a_recipe_gives_the_program_a_preprocessor_that_computes_the_same(recipe_class, edit, error):
+    recipe = make(task="pick", extra_step=TaskCodes(), recipe_class=recipe_class)
+    recipe.edit = edit
+    if error:
+        with pytest.raises(ValueError, match=error):
+            list(recipe.parts())
+    else:
+        [part] = recipe.parts()
+        steps = [type(step) for step in part.module.preprocessor.steps]
+        assert steps == [type(step) for step in edit(recipe.preprocessor.steps)]
