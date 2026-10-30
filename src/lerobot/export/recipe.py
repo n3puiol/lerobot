@@ -262,7 +262,10 @@ def repeated_runs(
 
 
 class ExportRecipe(abc.ABC):
-    """Knows one kind of policy, never a compiler: turns it into parts and makes the test case.
+    """Knows one kind of policy: turns it into parts and makes the test case.
+
+    It compiles nothing, though it may trace a part another way for a backend, such as with an attention the
+    backend's compiler takes.
 
     A policy gets its own recipe only when the default one, [`ActionChunkRecipe`], does not fit. It lives
     beside the policy's configuration, in `export_<type>.py`, as a class named like the configuration class

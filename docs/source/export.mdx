@@ -145,7 +145,7 @@ Run only bundles you trust, as you would any program. A bundle's programs are co
 
 ### Recipe and backend
 
-Two pieces do the work, and each one knows only one thing:
+Two pieces do the work:
 
 - A **recipe** knows the policy. It cuts the policy into one or more **parts**, gives example inputs for each, and makes the test case.
 - A **backend** knows the compiler. It turns one traced part into one program file, for example an ExecuTorch `.pte` file that runs on TensorRT.
@@ -156,7 +156,7 @@ checkpoint -> recipe -> parts -> backend -> bundle folder -> runtime
               knows the policy    knows the compiler           loads the program files
 ```
 
-So any recipe can be paired with any backend. Whether a given policy compiles still depends on the compiler: see [Supported policies and backends](#supported-policies-and-backends).
+So any recipe can be paired with any backend. A recipe may still trace a part another way for one backend, for example with an attention that the backend's compiler takes. Whether a given policy compiles still depends on the compiler: see [Supported policies and backends](#supported-policies-and-backends).
 
 ### One recipe per policy
 

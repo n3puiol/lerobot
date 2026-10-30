@@ -18,6 +18,7 @@ A recipe turns the policy into parts, a backend compiles each part into a progra
 holds the files with a manifest and a test case. The run side lives in [`lerobot.bundle`].
 """
 
+from .backends.executorch_tensorrt import ExecuTorchTensorRTConfig
 from .configs import ExportConfig
 from .recipe import (
     ACTION_OUTPUTS,
@@ -59,6 +60,7 @@ __all__ = [
     "BFLOAT16_TOLERANCE",
     "ChainRecipe",
     "ChunkActions",
+    "ExecuTorchTensorRTConfig",
     "ExportConfig",
     "ExportRecipe",
     "FLOAT32_TOLERANCE",
