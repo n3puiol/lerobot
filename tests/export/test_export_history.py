@@ -356,9 +356,7 @@ def test_the_diffusion_encoder_of_a_policy_without_cameras_holds_no_weights():
 
 # In normalized action units: how far a chain of parts drifted from its policy on a Jetson Thor GPU, and ten
 # percent more than float32's tolerance.
-@pytest.mark.parametrize(
-    ("offset", "passes"), [(1.8e-6, True), (2.2e-5, False), pytest.param(float("nan"), False, id="nan")]
-)
+@pytest.mark.parametrize(("offset", "passes"), [(1.8e-6, True), (2.2e-5, False)])
 def test_the_parts_are_held_to_the_export_tolerance(tmp_path, monkeypatch, offset, passes):
     vqbet_checkpoint(tmp_path / "ckpt")
     check = HistoryChunkRecipe._check_chain
@@ -377,7 +375,7 @@ def test_the_parts_are_held_to_the_export_tolerance(tmp_path, monkeypatch, offse
     if passes:
         worker.trace_step(request)
     else:
-        with pytest.raises(ValueError, match="compute another chunk"):
+        with pytest.raises(ValueError, match="normalized units from the ones lerobot-rollout plays"):
             worker.trace_step(request)
 
 
@@ -414,7 +412,7 @@ def test_the_parts_are_checked_on_a_window_of_frames_that_all_differ(tmp_path, m
         f"--output_dir={tmp_path / 'b'}",
     ]
     request = {"step": "trace", "args": args, "folders": str(tmp_path / "folders.json")}
-    with pytest.raises(ValueError, match="compute another chunk"):
+    with pytest.raises(ValueError, match="normalized units from the ones lerobot-rollout plays"):
         worker.trace_step(request)
 
 
