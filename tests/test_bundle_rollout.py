@@ -15,6 +15,7 @@
 """`lerobot-rollout --bundle.path`: a bundle on a robot, without PyTorch."""
 
 import importlib
+import logging
 import subprocess
 import sys
 import tomllib
@@ -96,6 +97,7 @@ def test_the_command_runs_a_bundle_without_torch(tmp_path, monkeypatch, plugins,
         "--robot.static_values=[1.0, 2.0, 3.0]",
         "--fps=100",
         "--duration=0.1",
+        "--status_interval_s=0.02",
         f"--robot.log={log}",
         cwd=REPO,
     )
@@ -151,6 +153,17 @@ def test_actions_follow_the_joint_names_the_bundle_records(tmp_path, loop_clock)
     # The state is read in the bundle's joint order (3, 2, 1), and each action is named the same way.
     assert _actions(tmp_path)[0] == {"motor_3.pos": 3.0, "motor_2.pos": 2.0, "motor_1.pos": 1.0}
     assert _actions(tmp_path)[1] == {"motor_3.pos": 6.0, "motor_2.pos": 4.0, "motor_1.pos": 2.0}
+
+
+def test_bundle_mode_logs_its_status_every_interval(tmp_path, caplog):
+    bundle = make_numpy_bundle(tmp_path / "bundle")
+    with caplog.at_level(logging.INFO, logger="lerobot.utils.rollout_status"):
+        rollout(_config(tmp_path, bundle, duration=0.3, status_interval_s=0.05))
+    lines = [r.getMessage() for r in caplog.records if r.name == "lerobot.utils.rollout_status"]
+    # At most one line per interval of the 0.3 s run.
+    assert 0 < len(lines) <= round(0.3 / 0.05), lines
+    assert all(line.startswith("Rollout: loop ") for line in lines), lines
+    assert any(" infer " in line for line in lines), lines
 
 
 def test_interpolation_sends_commands_between_actions(tmp_path, loop_clock):
@@ -293,6 +306,7 @@ def test_the_config_refuses_a_folder_that_is_not_a_bundle(tmp_path):
         ({"fps": 0.0}, "fps must be finite and > 0"),
         ({"fps": float("nan")}, "fps must be finite and > 0"),
         ({"interpolation_multiplier": 0}, "interpolation_multiplier must be >= 1"),
+        ({"status_interval_s": -1.0}, "status_interval_s must be finite and >= 0"),
     ],
 )
 def test_the_config_refuses_a_rate_that_cannot_run_before_the_bundle_loads(tmp_path, change, error):

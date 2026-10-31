@@ -15,9 +15,9 @@
 r"""Run a bundle written by `lerobot-export` on a robot, without PyTorch: `lerobot-rollout --bundle.path`.
 
 It reuses the robot and camera configs, the robot factory, the joint-order rule, the dispatch helpers, the
-interpolator, the cycle timer and the return to the starting pose of `lerobot-rollout`, and loads none of
-the PyTorch packages. So it runs the base strategy only: recording, teleoperation, the planner, RTC and
-remote inference need those packages, and stay with the PyTorch mode of `lerobot-rollout`.
+interpolator, the cycle timer, the status logs and the return to the starting pose of `lerobot-rollout`, and
+loads none of the PyTorch packages. So it runs the base strategy only: recording, teleoperation, the planner,
+RTC and remote inference need those packages, and stay with the PyTorch mode of `lerobot-rollout`.
 
 ```bash
 lerobot-rollout \
@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import logging
+import math
 import sys
 import time
 from collections.abc import Sequence
@@ -79,6 +80,7 @@ from lerobot.utils.cycle_timer import CycleTimer
 from lerobot.utils.import_utils import PLUGIN_DISCOVERY_SUFFIX, filter_arg, parse_plugin_args
 from lerobot.utils.process import ProcessSignalHandler
 from lerobot.utils.robot_utils import policy_hw_features, return_to_position
+from lerobot.utils.rollout_status import RolloutStatusReporter
 
 from .engine import BundleEngine
 from .manifest import Bundle, is_bundle
@@ -113,9 +115,13 @@ class BundleRolloutConfig:
     rename_map: dict[str, str] = field(default_factory=dict)
     # Move the robot back to the joint positions it had when it connected, before disconnecting.
     return_to_initial_position: bool = True
+    # Periodic health logs in seconds; 0 disables them.
+    status_interval_s: float = 5.0
 
     def __post_init__(self) -> None:
-        """Refuse a folder that is not a bundle before anything loads."""
+        """Refuse settings that cannot run, before anything loads."""
+        if not math.isfinite(self.status_interval_s) or self.status_interval_s < 0:
+            raise ValueError("status_interval_s must be finite and >= 0")
         if not is_bundle(self.bundle.path):
             raise ValueError(
                 f"{self.bundle.path} is not a bundle written by lerobot-export: it has no export.json. A "
@@ -176,6 +182,8 @@ def rollout(cfg: BundleRolloutConfig) -> None:
     bundle = Bundle.read(cfg.bundle.path)
     logger.info("Loading the bundle from '%s'...", bundle.path)
     engine = BundleEngine(bundle, task=cfg.task, rename_map=cfg.rename_map, stop_event=stop)
+    engine.latency.configure(cfg.status_interval_s)
+    status = RolloutStatusReporter(engine.latency, cfg.status_interval_s, device=None)
     robot = make_robot_from_config(cfg.robot)
     robot_frame = _RobotFrame.of(robot, bundle.manifest.action_names)
     engine.check_robot(robot_frame.shapes(), robot_frame.actions)
@@ -195,6 +203,7 @@ def rollout(cfg: BundleRolloutConfig) -> None:
         logger.info("Running the bundle on the robot")
         while not stop.is_set():
             timer.tick(new_cycle=interpolator.needs_new_action())
+            status.report_if_due(timer)
             if cfg.duration > 0 and time.perf_counter() - start >= cfg.duration:
                 logger.info("Duration limit reached (%.0fs)", cfg.duration)
                 break
