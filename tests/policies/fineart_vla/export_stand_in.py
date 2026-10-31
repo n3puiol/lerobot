@@ -14,8 +14,6 @@
 
 """A stand-in FineART-VLA for its export recipe, on FineART-VLA's preprocessor with a tiny tokenizer."""
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 
@@ -38,6 +36,7 @@ from lerobot.utils.constants import (  # noqa: E402
     OBS_LANGUAGE_TOKENS,
     OBS_STATE,
 )
+from tests.export.recipe_config import export_config  # noqa: E402
 
 CAMERA = "observation.images.front"
 CHUNK = 2
@@ -94,7 +93,5 @@ def make_recipe(monkeypatch, text_recipe=True) -> FineARTVLAExportRecipe:
         output_features={ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(3,))},
     )
     preprocessor, postprocessor = make_fineart_vla_pre_post_processors(config)
-    cfg = SimpleNamespace(
-        backend=SimpleNamespace(device="cpu"), seed=0, dataset=None, task="pick up the cube", tolerance=None
-    )
+    cfg = export_config("pick up the cube")
     return FineARTVLAExportRecipe(PromptReader(config).eval(), preprocessor, postprocessor, cfg)

@@ -38,6 +38,7 @@ from lerobot.policies.wall_oss_05.processor_wall_oss_05 import (  # noqa: E402
     make_wall_oss_05_pre_post_processors,
 )
 from lerobot.utils.constants import ACTION, OBS_STATE  # noqa: E402
+from tests.export.recipe_config import export_config  # noqa: E402
 from tests.policies.common.qwen2_5_vl_helpers import tiny_vision_tower  # noqa: E402
 
 CAMERA = "observation.images.front"
@@ -111,7 +112,5 @@ def make_recipe(long_side=448, short_side=None) -> WallOSS05ExportRecipe:
     preprocessor, postprocessor = make_wall_oss_05_pre_post_processors(config)
     (step,) = (step for step in preprocessor.steps if isinstance(step, WallOSS05TokenizerStep))
     step._processor = processor()
-    cfg = SimpleNamespace(
-        backend=SimpleNamespace(device="cpu"), seed=0, dataset=None, task="pick up the cube", tolerance=None
-    )
+    cfg = export_config("pick up the cube")
     return WallOSS05ExportRecipe(PromptReader(config).eval(), preprocessor, postprocessor, cfg)

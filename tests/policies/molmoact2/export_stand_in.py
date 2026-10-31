@@ -15,7 +15,6 @@
 """A stand-in MolmoAct2 for its export recipe, on MolmoAct2's preprocessor with its own image processor."""
 
 import re
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -35,6 +34,7 @@ from lerobot.policies.molmoact2.processor_molmoact2 import (  # noqa: E402
 )
 from lerobot.policies.pretrained import PreTrainedPolicy  # noqa: E402
 from lerobot.utils.constants import ACTION, OBS_STATE  # noqa: E402
+from tests.export.recipe_config import export_config  # noqa: E402
 
 CAMERA = "observation.images.front"
 CHUNK = 2
@@ -121,7 +121,5 @@ def make_recipe(monkeypatch, width=SIDE, crop_mode="resize") -> MolmoAct2ExportR
     # The last value is the gripper's, which the policy reads as it is.
     stats = {OBS_STATE: {"q01": low, "q99": high, "min": low, "max": high, "mask": [True, True, False]}}
     preprocessor, postprocessor = make_molmoact2_pre_post_processors(config, stats)
-    cfg = SimpleNamespace(
-        backend=SimpleNamespace(device="cpu"), seed=0, dataset=None, task="pick up the cube", tolerance=None
-    )
+    cfg = export_config("pick up the cube")
     return MolmoAct2ExportRecipe(PromptReader(config).eval(), preprocessor, postprocessor, cfg)
