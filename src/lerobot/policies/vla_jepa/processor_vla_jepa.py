@@ -136,6 +136,10 @@ class PreSnapGripperProcessorStep(PolicyActionProcessorStep):
         a[..., self.gripper_dim] = (a[..., self.gripper_dim] >= self.threshold).float()
         return a
 
+    def without_threshold(self) -> None:
+        """Nothing: the snap is the threshold, which `lerobot-export`'s check leaves out (see `action_pipelines`)."""
+        return None
+
     def get_config(self) -> dict[str, Any]:
         return {"gripper_dim": self.gripper_dim, "threshold": self.threshold}
 
@@ -168,6 +172,10 @@ class BinarizeGripperProcessorStep(PolicyActionProcessorStep):
         a = action.clone()
         a[..., self.gripper_dim] = 1.0 - 2.0 * (a[..., self.gripper_dim] > self.threshold).float()
         return a
+
+    def without_threshold(self) -> None:
+        """Nothing: the step is the threshold, which `lerobot-export`'s check leaves out (see `action_pipelines`)."""
+        return None
 
     def get_config(self) -> dict[str, Any]:
         return {"gripper_dim": self.gripper_dim, "threshold": self.threshold}
