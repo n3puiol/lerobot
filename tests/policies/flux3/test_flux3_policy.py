@@ -40,7 +40,7 @@ from lerobot.optim.ema import EMA, ConstantEMAConfig
 from lerobot.optim.schedulers import FrozenWarmupConstantSchedulerConfig
 from lerobot.policies import factory
 from lerobot.policies.factory import get_policy_class, make_policy_config, make_pre_post_processors
-from lerobot.policies.flux3 import Flux3Config, Flux3Policy, make_flux3_pre_post_processors
+from lerobot.policies.flux3 import Flux3Config, Flux3Policy, make_flux3_pre_post_processors, modeling_flux3
 from lerobot.policies.flux3.f3 import (
     JointSingleSeq,
     JointSingleSeqParams,
@@ -821,6 +821,34 @@ def test_frozen_components_stay_unregistered_eval_and_follow_device_moves(monkey
     policy.to(torch.float64)
     assert vae_module.weight.dtype == torch.float64  # _apply still moves them along
     assert policy.frozen is frozen
+
+
+def test_parts_are_built_on_the_default_device(monkeypatch):
+    # An export builds the policy under `torch.device(<its device>)`; a part made on the CPU would be copied.
+    devices = {}
+
+    def recorder(name):
+        def build(*args, device, **kwargs):
+            devices[name] = torch.device(device)
+
+        return build
+
+    builders = ("build_action_dit", "load_video_vae", "load_text_encoder")
+    for name in builders:
+        monkeypatch.setattr(modeling_flux3, name, recorder(name))
+    builder = SimpleNamespace(dit_params=None, modality="action", dtype_=torch.float32)
+    with torch.device("meta"):
+        Flux3Policy._build_dit(builder, droid_config())
+        Flux3Policy._build_video_vae(builder, droid_config())
+        Flux3Policy._build_text_encoder(builder, droid_config())
+    assert devices == dict.fromkeys(builders, torch.device("meta"))
+
+
+def test_fresh_heads_are_made_on_the_cpu_under_any_default_device():
+    # Their xavier draw reads a CPU generator, which cannot fill a tensor on a GPU.
+    with torch.device("meta"):
+        heads = fresh_head_state_dict(64, "myrobot", 16)
+    assert {tensor.device for tensor in heads.values()} == {torch.device("cpu")}
 
 
 def test_compile_model_wraps_the_inference_dit_forward_only(fake_vae, monkeypatch):
