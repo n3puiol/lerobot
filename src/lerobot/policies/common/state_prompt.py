@@ -19,15 +19,16 @@ prompt's tokens, and its length, change on every frame. A transformers tokenizer
 one task the prompt is the same before and after the state, and each bin number has the same tokens wherever it
 stands, for a tokenizer that splits numbers off the text around them as Gemma's does. `StatePromptTokens` keeps
 those pieces and places them as pi0.5's `StatePrompt` places its rows: each valid token takes the next position,
-and the prompt is right-padded to a fixed length, with a mask that leaves the padding out. A recipe still compares
-what it builds with the policy's processor, on its eager frames.
+and the prompt is padded to a fixed length, with a mask that leaves the padding out. The padding goes on the right,
+or on the left for a model that reads the end of its prompt. A recipe still compares what it builds with the
+policy's processor, on its eager frames.
 """
 
 from __future__ import annotations
 
 from abc import abstractmethod
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, Literal
 
 import torch
 from torch import Tensor
@@ -68,6 +69,8 @@ class StatePromptTokens:
             The prompt's fixed length. `None` is the longest a state can make.
         device (`torch.device`, *optional*):
             Where the program runs.
+        padding_side (`str`, *optional*, defaults to `"right"`):
+            Where the padding goes, `"right"` or `"left"`, as a tokenizer's `padding_side`.
     """
 
     def __init__(
@@ -79,6 +82,7 @@ class StatePromptTokens:
         state_dim: int,
         length: int | None = None,
         device: torch.device | None = None,
+        padding_side: Literal["right", "left"] = "right",
     ) -> None:
         width = max(map(len, pieces))
         longest = len(start) + state_dim * width + len(end)
@@ -96,6 +100,8 @@ class StatePromptTokens:
         self.piece_positions = torch.arange(width, device=device)
         self.positions = torch.arange(length - len(start), device=device)
         self.pad_id = pad_id
+        self.padding_side = padding_side
+        self.length = length
 
     @classmethod
     def around(
@@ -106,6 +112,7 @@ class StatePromptTokens:
         pad_id: int,
         length: int | None = None,
         device: torch.device | None = None,
+        padding_side: Literal["right", "left"] = "right",
     ) -> StatePromptTokens:
         """The prompt `ids` a processor made for a state with these bin indices, split around the state."""
         state = [token for index in bins for token in pieces[index]]
@@ -116,7 +123,7 @@ class StatePromptTokens:
                 "program cannot write them in."
             )
         start, end = starts[0], starts[0] + len(state)
-        return cls(ids[:start], ids[end:], pieces, pad_id, len(bins), length, device)
+        return cls(ids[:start], ids[end:], pieces, pad_id, len(bins), length, device, padding_side)
 
     def __call__(self, bins: Tensor) -> tuple[Tensor, Tensor]:
         """The token ids and the mask of the prompt's tokens, both `[length]`, for the state's bin indices."""
@@ -128,8 +135,13 @@ class StatePromptTokens:
             )
         )
         tail, tail_mask = compact(tokens, valid, self.positions, self.pad_id)
+        ids = torch.cat((self.start, tail))
         mask = torch.cat((torch.ones_like(self.start, dtype=torch.bool), tail_mask))
-        return torch.cat((self.start, tail)), mask
+        if self.padding_side == "left":
+            # Rotate the padding from the end to the front.
+            order = (torch.arange(self.length, device=ids.device) - (~mask).sum()) % self.length
+            ids, mask = ids[order], mask[order]
+        return ids, mask
 
 
 def _extreme_states(transition: EnvTransition) -> Iterator[EnvTransition]:
