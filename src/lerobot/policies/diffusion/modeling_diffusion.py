@@ -43,12 +43,14 @@ else:
     DDIMScheduler = None
     DDPMScheduler = None
 
+from ..checkpoint import SafetensorsCheckpoint
 from ..common.ddpm_scheduler import ExportableDDPMScheduler, InferenceStepsMixin
 from ..pretrained import PreTrainedPolicy
 from ..utils import (
     get_device_from_parameters,
     get_dtype_from_parameters,
     get_output_shape,
+    log_model_loading_keys,
     populate_queues,
 )
 from .configuration_diffusion import DiffusionConfig
@@ -89,6 +91,24 @@ class DiffusionPolicy(PreTrainedPolicy):
 
     def get_optim_params(self) -> dict:
         return self.diffusion.parameters()
+
+    @classmethod
+    def _load_checkpoint(
+        cls, model: "DiffusionPolicy", checkpoint: SafetensorsCheckpoint, map_location: str, strict: bool
+    ) -> "DiffusionPolicy":
+        """Load the weights, also from a checkpoint saved with the other `compile_model` setting."""
+        # `torch.compile` adds `_orig_mod.` to the U-Net's names. They are renamed at load, not at save, so
+        # the saved names stay the same for other LeRobot releases.
+        plain, compiled = "diffusion.unet.", "diffusion.unet._orig_mod."
+        own = model.state_dict().keys()
+        # The shared loader also gets a checkpoint with both names, so that a strict load rejects it.
+        if any(key.startswith(plain) for key in own & checkpoint.keys()):
+            return super()._load_checkpoint(model, checkpoint, map_location, strict)
+        old, new = (plain, compiled) if any(key.startswith(compiled) for key in own) else (compiled, plain)
+        state_dict = {key.replace(old, new): tensor for key, tensor in checkpoint.tensors()}
+        missing_keys, unexpected_keys = model.load_state_dict(state_dict, strict=strict)
+        log_model_loading_keys(missing_keys, unexpected_keys)
+        return model
 
     def reset(self):
         """Clear observation and action queues. Should be called on `env.reset()`"""

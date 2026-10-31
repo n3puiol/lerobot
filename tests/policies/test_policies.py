@@ -26,7 +26,7 @@ pytest.importorskip("datasets", reason="datasets is required (install lerobot[da
 
 from huggingface_hub.constants import SAFETENSORS_SINGLE_FILE
 from packaging import version
-from safetensors.torch import load_file
+from safetensors.torch import load_file, save_file
 
 from lerobot.configs.default import DatasetConfig
 from lerobot.configs.train import TrainPipelineConfig
@@ -464,8 +464,6 @@ def test_sharded_load_keeps_the_hook_strictness_for_shape_mismatches(
     dummy_dataset_metadata, tmp_path, monkeypatch
 ):
     """A shape-aware hook (FastWAM) sees the mismatched tensor of a shard: skipped with strict=False, an error with strict=True."""
-    from safetensors.torch import load_file, save_file
-
     policy_cls, policy_cfg, policy, save_dir, shards = _sharded_act(
         dummy_dataset_metadata, tmp_path, monkeypatch
     )
@@ -538,6 +536,50 @@ def test_sharded_load_without_a_hook_streams_the_shards(dummy_dataset_metadata, 
     with pytest.raises(RuntimeError, match="missing keys"):
         policy_cls.from_pretrained(save_dir, config=policy_cfg, strict=True)
     policy_cls.from_pretrained(save_dir, config=policy_cfg, strict=False)
+
+
+# A plain save and load is already covered by test_save_and_load_pretrained.
+@pytest.mark.skipif("diffusion" not in AVAILABLE_POLICIES, reason="needs diffusers")
+@pytest.mark.parametrize(
+    ("saved_compiled", "loaded_compiled", "dynamo_disabled"),
+    [(True, True, "0"), (True, False, "0"), (False, True, "0"), (True, True, "1")],
+)
+def test_diffusion_loads_weights_saved_with_either_compile_model(
+    dummy_dataset_metadata, tmp_path, monkeypatch, caplog, saved_compiled, loaded_compiled, dynamo_disabled
+):
+    config = make_policy_config("diffusion", compile_model=saved_compiled, down_dims=(64, 128))
+    policy = make_policy(config, ds_meta=dummy_dataset_metadata)
+    # Older checkpoints hold normalization buffers that the policy no longer has.
+    policy.register_buffer("normalize_inputs", torch.zeros(1))
+    policy.save_pretrained(tmp_path)
+    # The names only differ if a compiled policy really saves the wrapper's.
+    saved_keys = load_file(tmp_path / SAFETENSORS_SINGLE_FILE)
+    assert any(key.startswith("diffusion.unet._orig_mod.") for key in saved_keys) == saved_compiled
+
+    config.compile_model = loaded_compiled
+    # With TORCHDYNAMO_DISABLE=1, `torch.compile` returns the U-Net as it is, so its names stay plain.
+    monkeypatch.setenv("TORCHDYNAMO_DISABLE", dynamo_disabled)
+    loaded_policy = type(policy).from_pretrained(tmp_path, config=config)
+
+    torch.testing.assert_close(list(policy.parameters()), list(loaded_policy.parameters()), rtol=0, atol=0)
+    assert "Unexpected key(s) when loading model: ['normalize_inputs']" in caplog.text
+    with pytest.raises(RuntimeError, match="normalize_inputs"):
+        type(policy).from_pretrained(tmp_path, config=config, strict=True)
+
+
+@pytest.mark.skipif("diffusion" not in AVAILABLE_POLICIES, reason="needs diffusers")
+def test_diffusion_strict_load_rejects_both_names_of_a_unet_weight_in_two_shards(
+    dummy_dataset_metadata, tmp_path
+):
+    config = make_policy_config("diffusion", down_dims=(64, 128))
+    policy = make_policy(config, ds_meta=dummy_dataset_metadata)
+    plain = policy.state_dict()
+    compiled = {key.replace("unet.", "unet._orig_mod."): w for key, w in plain.items() if "unet." in key}
+    files = [tmp_path / "plain.safetensors", tmp_path / "compiled.safetensors"]
+    save_file(plain, files[0])
+    save_file(compiled, files[1])
+    with pytest.raises(RuntimeError, match="unexpected keys"):
+        policy._load_weight_files(policy, files, "cpu", strict=True)
 
 
 @pytest.mark.parametrize("multikey", [True, False])
