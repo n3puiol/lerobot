@@ -249,7 +249,8 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
             token=token,
             local_files_only=local_files_only,
         )
-        policy = cls._load_weight_files(instance, weight_files, device, strict)
+        # Read on the CPU: on a GPU, the whole file would sit beside the parameters it is copied into.
+        policy = cls._load_weight_files(instance, weight_files, "cpu", strict)
 
         policy.to(device)
         policy.eval()
