@@ -62,6 +62,7 @@ from lerobot.utils.constants import (
 )
 from lerobot.utils.import_utils import _scipy_available, _transformers_available, require_package
 
+from ..common.input_checks import check_input
 from .configuration_molmoact2 import MolmoAct2Config
 from .utils_molmoact2 import (
     hf_token as _hf_token,
@@ -647,14 +648,11 @@ class _MolmoAct2MaskedNormalizationMixin(_MaskedNormalizationBase):
 
     @staticmethod
     def _validate_masked_passthrough_range(tensor: Tensor, mask: Tensor, key: str) -> None:
-        passthrough_mask = ~mask.expand_as(tensor)
-        if not bool(passthrough_mask.any()):
-            return
-        passthrough_values = tensor[passthrough_mask]
-        if bool(((passthrough_values < -1.0) | (passthrough_values > 1.0)).any()):
-            raise ValueError(
-                f"MolmoAct2 {key} gripper values are not under [-1, 1]. Please set normalize_gripper=True."
-            )
+        outside = (tensor < -1.0) | (tensor > 1.0)
+        check_input(
+            ~(outside & ~mask.expand_as(tensor)),
+            f"MolmoAct2 {key} gripper values are not under [-1, 1]. Please set normalize_gripper=True.",
+        )
 
     def _apply_transform(
         self, tensor: Tensor, key: str, feature_type: FeatureType, *, inverse: bool = False
@@ -702,14 +700,11 @@ class MolmoAct2ClampNormalizedProcessorStep(ProcessorStep):
 
     @staticmethod
     def _validate_masked_passthrough_range(tensor: Tensor, mask: Tensor, key: str) -> None:
-        passthrough_mask = ~mask.expand_as(tensor)
-        if not bool(passthrough_mask.any()):
-            return
-        passthrough_values = tensor[passthrough_mask]
-        if bool(((passthrough_values < -1.0) | (passthrough_values > 1.0)).any()):
-            raise ValueError(
-                f"MolmoAct2 {key} gripper values are not under [-1, 1]. Please set normalize_gripper=True."
-            )
+        outside = (tensor < -1.0) | (tensor > 1.0)
+        check_input(
+            ~(outside & ~mask.expand_as(tensor)),
+            f"MolmoAct2 {key} gripper values are not under [-1, 1]. Please set normalize_gripper=True.",
+        )
 
     def _clamp_tensor(self, tensor: Tensor, key: str) -> Tensor:
         mask = (self.normalization_masks or {}).get(key)
