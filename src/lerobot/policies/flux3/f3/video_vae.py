@@ -19,7 +19,7 @@ import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -31,12 +31,14 @@ import torch.nn.functional as F  # noqa: N812
 from safetensors.torch import load_file
 from torch import Tensor
 
-from lerobot.utils.import_utils import _natten_available, require_package
+from lerobot.utils.import_utils import _natten_available
 
 from ..utils import resolve_weights
+from .neighborhood import neighborhood_attention
 from .positional import prc_vid, scatter_ids, times_to_ids
 
 if TYPE_CHECKING or _natten_available:
+    from natten import HAS_LIBNATTEN
     from natten.functional import na2d, na3d
 
 logger = logging.getLogger(__name__)
@@ -45,6 +47,9 @@ _norm_layer = partial(nn.LayerNorm, eps=1e-5)
 
 # Passed as the `backend` argument of NATTEN's kernels. When unset, NATTEN picks the fastest one.
 _NATTEN_BACKEND_ENV = "F3_NATTEN_BACKEND"
+# NATTEN imports without its fused kernels from a wheel built for another torch, and on ROCm. It would then
+# run unfused flex attention, which needs more than 1 TiB for a video chunk of the default canvas.
+_natten_kernels = _natten_available and HAS_LIBNATTEN
 
 
 @dataclass
@@ -339,23 +344,25 @@ class Natten3D(nn.Module):
             k = self.k_norm(k).to(v.dtype)
         q, k = self.rope(q, k)
 
+        # A window cannot be longer than the input, so a single frame takes 2D attention.
         if t == 1:
-            out = na2d(
-                q.squeeze(1),
-                k.squeeze(1),
-                v.squeeze(1),
-                kernel_size=self.window_size[1:],
-                backend=os.environ.get(_NATTEN_BACKEND_ENV),
-            ).unsqueeze(1)
+            q, k, v = q.squeeze(1), k.squeeze(1), v.squeeze(1)
+            kernel_size, is_causal = self.window_size[1:], [False, False]
         else:
-            out = na3d(
+            kernel_size, is_causal = self.window_size, [self.causal, False, False]
+        # NATTEN's fused kernels need CUDA. On the CPU it uses flex attention, far slower than the plain path.
+        if _natten_kernels and q.is_cuda:
+            na = na2d if t == 1 else na3d
+            out = na(
                 q,
                 k,
                 v,
-                is_causal=[self.causal, False, False],
-                kernel_size=self.window_size,
+                kernel_size=kernel_size,
+                is_causal=is_causal,
                 backend=os.environ.get(_NATTEN_BACKEND_ENV),
             )
+        else:
+            out = neighborhood_attention(q, k, v, kernel_size, is_causal)
         out = out.reshape(b, t, h, w, c)
         return self.proj(out)
 
@@ -914,6 +921,18 @@ from .runtime import random_init_  # noqa: E402
 VIDEO_VAE_WEIGHTS_FILENAME = "video_vae.safetensors"
 
 
+@cache
+def _note_attention(device_type: str) -> None:
+    """Warn once when CUDA tensors get the plain attention. Called by ``VideoVAE`` because a log call inside the
+    compiled attention blocks would split their graphs."""
+    if device_type == "cuda" and not _natten_kernels:
+        logger.warning(
+            "NATTEN's fused kernels are not available, so the Video VAE computes its attention on CUDA in "
+            "plain PyTorch, which is much slower and ignores F3_NATTEN_BACKEND. They need an NVIDIA GPU and a "
+            "NATTEN wheel built for your torch, see https://huggingface.co/docs/lerobot/flux3."
+        )
+
+
 class VideoVAE:
     """Frozen video VAE behind the encode/decode contract the packing code relies on.
 
@@ -933,6 +952,7 @@ class VideoVAE:
 
     @torch.inference_mode()
     def encode(self, video: Tensor) -> Tensor:
+        _note_attention(video.device.type)
         num_frames = video.shape[2]
         if (num_frames - 1) % 4 != 0:
             raise ValueError(
@@ -949,6 +969,7 @@ class VideoVAE:
     @torch.inference_mode()
     def encode_task(self, video: Tensor) -> Tensor:
         """Native task-LoRA encoding: independent snapshots/future clip, without DROID black padding."""
+        _note_attention(video.device.type)
         return self._model.encode(video, chunked_encode=False)
 
     @torch.inference_mode()
@@ -966,15 +987,9 @@ def load_video_vae(
 
     ``weights``: ``None`` -> random init (shapes only, for wiring tests), a ``.safetensors`` file, a
     distributed-checkpoint directory (``.metadata`` + ``__*.distcp``), or a Hub ``repo_id[:filename]``
-    (default filename ``video_vae.safetensors``). Requires NATTEN to construct the model.
+    (default filename ``video_vae.safetensors``). On CUDA its attention runs NATTEN's fused kernels when they
+    load, and otherwise (or on another device) the same neighborhood attention in plain PyTorch.
     """
-    try:
-        require_package("natten", "flux3")
-    except ImportError as e:
-        raise ImportError(
-            "The FLUX3 video VAE requires NATTEN. Install a torch/CUDA-matched wheel from "
-            "https://whl.natten.org; see docs/source/flux3.mdx."
-        ) from e
     params = ViTNormInferenceParams(
         use_compile=compile_model,
         compile_decoder=compile_model,
