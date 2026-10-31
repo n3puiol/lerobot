@@ -47,6 +47,11 @@ if TYPE_CHECKING:
 class WallXExportRecipe(VisionGridRecipe):
     """[`VisionGridRecipe`] with WALL-X's tokenizer step made traceable, the vision tower on a fixed grid."""
 
+    # In bfloat16, eager PyTorch alone moved the test case's actions by up to 0.12 on a DGX Spark and 0.09 on an
+    # A100, and correct bundles differed by up to 0.22 on the Spark and 0.125 on the A100. Zeroed actions or a
+    # skipped layer moved them by 1.1, and swapped keys and values by 8.6: 0.5 leaves at least twice the margin on
+    # both sides.
+    bfloat16_tolerance = 0.5
     grid_type = Qwen2_5_VisionGrid
 
     @classmethod

@@ -22,6 +22,7 @@ from .backends.executorch_tensorrt import ExecuTorchTensorRTConfig
 from .configs import ExportConfig
 from .recipe import (
     ACTION_OUTPUTS,
+    BFLOAT16_STEPS_TOLERANCE,
     BFLOAT16_TOLERANCE,
     FLOAT32_TOLERANCE,
     ActionChunkRecipe,
@@ -58,6 +59,7 @@ from .recipe import (
 __all__ = [
     "ACTION_OUTPUTS",
     "ActionChunkRecipe",
+    "BFLOAT16_STEPS_TOLERANCE",
     "BFLOAT16_TOLERANCE",
     "ChainRecipe",
     "ChunkActions",
