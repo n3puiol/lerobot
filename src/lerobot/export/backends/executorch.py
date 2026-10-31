@@ -60,10 +60,10 @@ def lower(
     from executorch.exir import to_edge_transform_and_lower
     from executorch.exir.passes.constant_prop_pass import constant_prop_pass
 
-    # Folding skips in-place ops, so a value written in place from constants, as `ids[mask] = ...`, needs the
-    # functional form first. No op is decomposed here.
+    # The trace step saved the functional form, which folding needs for a value written in place from
+    # constants, as `ids[mask] = ...`.
     compiled = to_edge_transform_and_lower(
-        constant_prop_pass(program.run_decompositions({})),
+        constant_prop_pass(program),
         partitioner=[partitioner],
         compile_config=compile_config,
     ).to_executorch(backend_config)

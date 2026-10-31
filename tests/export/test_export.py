@@ -870,7 +870,8 @@ def test_a_backend_folds_what_a_program_computes_from_constants(tmp_path, monkey
         lambda program, **kwargs: lowered.append(program) or to_edge(program, **kwargs),
     )
     with torch.no_grad():
-        program = torch.export.export(MaskedPositions().eval(), (torch.randn(8, 4),))
+        # As the trace step saves it.
+        program = torch.export.export(MaskedPositions().eval(), (torch.randn(8, 4),)).run_decompositions({})
     ExecuTorchXNNPACKConfig().compile(program, tmp_path / "model.pte")
     ops = [str(node.target) for node in lowered[0].graph.nodes if node.op == "call_function"]
     assert not [op for op in ops if "nonzero" in op or "index" in op], ops
