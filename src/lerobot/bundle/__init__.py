@@ -18,12 +18,16 @@ Nothing here imports PyTorch, so the `lerobot-export` parent process and a proce
 programs can load these modules without it.
 """
 
+from .action_tokens import CLEAN_UP, ActionDecoder
 from .engine import BundleEngine
 from .manifest import (
+    ACTION_TOKENIZER,
     ACTIONS_MASK,
     CONSTANTS,
     CONTINUOUS_ACTIONS,
+    DECODED_ACTIONS,
     EMBEDDINGS,
+    GENERATED_TOKENS,
     KNOWN_TASKS,
     NOISE,
     POLICY_CONFIG,
@@ -31,6 +35,7 @@ from .manifest import (
     TASK_LENGTH,
     TEST_CASE,
     TOKENIZER,
+    ActionTokens,
     Bundle,
     BundleManifest,
     ProgramFiles,
@@ -44,12 +49,18 @@ from .task_tokens import clean, tokenize
 
 __all__ = [
     "ACTIONS_MASK",
+    "ACTION_TOKENIZER",
+    "ActionDecoder",
+    "ActionTokens",
     "Bundle",
     "BundleEngine",
     "BundleManifest",
+    "CLEAN_UP",
     "CONSTANTS",
     "CONTINUOUS_ACTIONS",
+    "DECODED_ACTIONS",
     "EMBEDDINGS",
+    "GENERATED_TOKENS",
     "KNOWN_TASKS",
     "NOISE",
     "POLICY_CONFIG",

@@ -26,6 +26,7 @@ from .recipe import (
     BFLOAT16_TOLERANCE,
     FLOAT32_TOLERANCE,
     ActionChunkRecipe,
+    ActionTokenData,
     ChainRecipe,
     ChunkActions,
     ExportRecipe,
@@ -59,6 +60,7 @@ from .recipe import (
 __all__ = [
     "ACTION_OUTPUTS",
     "ActionChunkRecipe",
+    "ActionTokenData",
     "BFLOAT16_STEPS_TOLERANCE",
     "BFLOAT16_TOLERANCE",
     "ChainRecipe",
