@@ -37,6 +37,8 @@ from lerobot.bundle.manifest import (
     TEST_CASE,
     Bundle,
     BundleManifest,
+    ProgramFiles,
+    ProgramRun,
 )
 from lerobot.bundle.runtime import RUNTIMES
 from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_STATE
@@ -541,6 +543,49 @@ def test_engine_keeps_a_copy_of_each_past_frame(tmp_path):
     np.testing.assert_array_equal(action, [11.0, 11.0, 11.0])
 
 
+class Accumulate(nn.Module):
+    """A chunk of one action: the state plus the states of the chunks before, whose sum the bundle carries."""
+
+    def forward(self, state: Tensor, total: Tensor) -> tuple[Tensor, Tensor]:
+        return (state + total)[None], total + state
+
+
+# Two chunks, so the check passes only if the second one reads what the first one carried.
+CHUNKS = {OBS_STATE: np.array([[1.0, 1.0, 1.0], [2.0, 2.0, 2.0]], np.float32)}
+
+
+def _carry_bundle(folder) -> Bundle:
+    """A bundle of `Accumulate` whose test case plays `CHUNKS` and expects the actions they give."""
+    folder.mkdir(parents=True)
+    module = Accumulate()
+    total = torch.zeros(3)
+    for state in torch.from_numpy(CHUNKS[OBS_STATE]):
+        actions, total = module(state, total)
+    torch.export.save(torch.export.export(module, (torch.ones(3), torch.zeros(3))), folder / "model.pt2")
+    save_file({**CHUNKS, ACTION: actions.numpy()}, folder / TEST_CASE)
+    manifest = BundleManifest(
+        backend="torch_test",
+        runtime="torch_test",
+        runtime_imports=["tests.export.torch_backend"],
+        programs={"model": ProgramFiles("model.pt2")},
+        runs=[ProgramRun("model", "model", [OBS_STATE, "total"], [ACTION, "total"])],
+        carry={"total": [3]},
+        action_scale=[1.0] * 3,
+        tolerance=1e-4,
+    )
+    Bundle(folder, manifest).write()
+    return Bundle.read(folder)
+
+
+def test_engine_carries_values_from_chunk_to_chunk_until_a_reset(tmp_path):
+    engine = BundleEngine(_carry_bundle(tmp_path / "bundle"))
+    actions = [engine.get_action({OBS_STATE: state}) for state in _states(10, 20, 30)]
+    # From zeros at the first chunk: the check of the test case leaves nothing behind.
+    np.testing.assert_array_equal(np.stack(actions), _states(10, 30, 60))
+    engine.reset()
+    np.testing.assert_array_equal(engine.get_action({OBS_STATE: _states(20)[0]}), _states(20)[0])
+
+
 @pytest.mark.parametrize(
     ("change", "error"),
     [
@@ -562,6 +607,7 @@ def test_engine_keeps_a_copy_of_each_past_frame(tmp_path):
         ({"tolerance": float("inf")}, "tolerance must be a finite number"),
         ({"tolerance": -1.0}, "tolerance must be a finite number of at least 0"),
         ({"history": {OBS_STATE: 0}}, "whole number of frames above 0"),
+        ({"carry": {"total": 3}}, "shape of whole numbers"),
     ],
 )
 def test_bundle_refuses_a_manifest_it_cannot_run(tmp_path, change, error):
@@ -589,6 +635,7 @@ def test_bundle_refuses_a_manifest_it_cannot_run(tmp_path, change, error):
         ({"task_tokens": {"prompt_ops": ["strip"]}}, "task_tokens"),
         ({"task_tokens": {"prompt_ops": [[]]}}, "task_tokens"),
         ({"history": ["observation.images.cam"]}, "history"),
+        ({"carry": ["plan"]}, "carry"),
     ],
 )
 def test_bundle_refuses_a_manifest_in_a_form_it_does_not_read(tmp_path, change, wrong):
@@ -655,6 +702,13 @@ def test_a_manifest_leaves_out_the_fields_at_their_default(tmp_path):
         ),
         (_history_bundle, {"history": {OBS_ENV_STATE: 3}}, {}, rf"history of \['{OBS_ENV_STATE}'\]"),
         (_history_bundle, {}, {OBS_ENV_STATE: np.ones((3, 2), np.float32)}, "same number of frames"),
+        (_carry_bundle, {"carry": {"total": [3], "sum": [3]}}, {}, r"carries \['sum'\].*no run writes"),
+        (
+            _carry_bundle,
+            {"carry": {"total": [3], OBS_STATE: [3]}},
+            {},
+            r"carries \['observation.state'\] between chunks, which is the name",
+        ),
     ],
 )
 def test_engine_refuses_a_bundle_it_cannot_run(tmp_path, make, change, case, error):
