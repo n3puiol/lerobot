@@ -32,6 +32,7 @@ table.
 
 from __future__ import annotations
 
+import abc
 import logging
 import os
 from collections.abc import Iterator
@@ -49,8 +50,8 @@ from lerobot.export import (
     BFLOAT16_STEPS_TOLERANCE,
     BFLOAT16_TOLERANCE,
     FLOAT32_TOLERANCE,
+    ChainRecipe,
     ChunkActions,
-    ExportRecipe,
     Part,
     RunPlan,
     TaskTokenData,
@@ -93,6 +94,8 @@ if TYPE_CHECKING:
     from lerobot.configs import PolicyFeature
     from lerobot.export import ExportConfig
 
+    from ..pi0.configuration_pi0 import PI0Config
+    from ..pi0.modeling_pi0 import PI0Policy, PI0Pytorch
     from .configuration_pi05 import PI05Config
 
 logger = logging.getLogger(__name__)
@@ -278,7 +281,7 @@ class PI05LanguageModelLayers(nn.Module):
     alone. Full attention over the whole prompt is what SDPA expresses, so the layers use it.
     """
 
-    def __init__(self, model: PI05Pytorch, layers: range):
+    def __init__(self, model: PI05Pytorch | PI0Pytorch, layers: range):
         super().__init__()
         language_model = model.paligemma_with_expert.paligemma.model.language_model
         language_model.set_attn_implementation("sdpa")
@@ -375,33 +378,41 @@ class PI05Step(nn.Module):
         return x_t + self.dt * velocity[0]
 
 
-class PI05ExportRecipe(ExportRecipe):
-    """pi0.5 as a chain of small programs that runs any task: see this module's documentation.
+class PaliGemmaChainRecipe(ChainRecipe):
+    """A PaliGemma policy with an action expert as a chain of small programs, as pi0 and pi0.5 export.
 
     It builds the policy on the meta device and loads each part's weights when the part is made, so the trace
     holds one part's weights at a time. The test case's actions are the parts run one after another in PyTorch.
     When the whole policy fits in memory, they are also compared with the policy's own `predict_action_chunk`.
     For a bfloat16 checkpoint whose policy fits in float32, the chain is run again in float32 and that run is
     compared with the float32 policy instead.
+    A subclass makes the `embed` program (`_embed`) and the step (`_step`).
 
     Args:
         cfg (`ExportConfig`):
             The `lerobot-export` configuration.
     """
 
-    # pi0.5 runs ten bfloat16 denoising steps.
+    # The policy runs ten bfloat16 denoising steps by default (`num_inference_steps`).
     bfloat16_tolerance = BFLOAT16_STEPS_TOLERANCE
+    policy_class: type[PI05Policy | PI0Policy]
+    # The modules the step runs.
+    step_modules: tuple[str, ...]
+    # `export_task` always gives one.
+    task: str
+    # The outputs of `embed`, after the prefix's embeddings and padding mask, that the step also reads.
+    step_inputs: tuple[str, ...] = ()
 
     @classmethod
-    def load(cls, cfg: ExportConfig) -> PI05ExportRecipe:
+    def load(cls, cfg: ExportConfig) -> PaliGemmaChainRecipe:
         """The recipe, with no weight loaded yet."""
         return cls(cfg)
 
     def __init__(self, cfg: ExportConfig) -> None:
         from transformers.utils import cached_file
 
-        policy_config = cast("PI05Config", cfg.policy)
-        refuse_peft_adapter(policy_config, "pi0.5")
+        policy_config = cast("PI05Config | PI0Config", cfg.policy)
+        refuse_peft_adapter(policy_config, self.policy_name)
         self.cfg = cfg
         self._device = torch.device(cfg.backend.device)
         policy_config.device = cfg.backend.device
@@ -436,63 +447,11 @@ class PI05ExportRecipe(ExportRecipe):
         # bfloat16 that moved pi0.5's actions by up to 0.03 on random frames and LIBERO's test frame. In
         # float32 they moved pi0's by up to 2.2e-5 on 8 random frames, and the smallest structural error tried
         # by 4.5e-3, so 1e-4 sits between the two.
-        self._policy_tolerance = BFLOAT16_TOLERANCE if policy_config.dtype == torch.bfloat16 else 1e-4
+        self.policy_tolerance = BFLOAT16_TOLERANCE if policy_config.dtype == torch.bfloat16 else 1e-4
         self._read_features(policy_config)
         renames = preprocessor_renames(self.preprocessor)
         self._state_name = next(name for name in self._features if renames.get(name, name) == OBS_STATE)
-        self._state_dim = frame_shapes(self._features)[self._state_name][0]
-        exported = self.task = export_task(cfg, self._metadata, "pi0.5")
-        # A dataset without episodes has no tasks.
-        tasks = None if self._metadata is None else self._metadata.tasks
-        dataset_tasks = [] if tasks is None else [str(t) for t in tasks.index]
-        known_tasks = list(dict.fromkeys([exported, *dataset_tasks]))
-        # The policy's processor makes a prompt for an empty dataset task too, so only the exported one counts.
-        if not clean(TASK_PROMPT_OPS[:-1], exported).strip():
-            raise ValueError(f"The task {exported!r} is empty once cleaned, so pi0.5's prompt holds no task.")
-
-        self._tokenizer_step = self.preprocessor.get_steps(TokenizerProcessorStep)[0]
-        if self._tokenizer_step.tokenizer_name is None:
-            raise ValueError(
-                "pi0.5's tokenizer step names no tokenizer, so its tokenizer file cannot be copied."
-            )
-        self._tokenizer_file = Path(cached_file(self._tokenizer_step.tokenizer_name, "tokenizer.json"))
-        self._check_prompt_ops(known_tasks)
-        ids = tokenize(self._tokenizer_file, [clean(TASK_PROMPT_OPS, task) for task in known_tasks])
-        self._known_tasks = dict(zip(known_tasks, ids, strict=True))
-        tokenizer = self._tokenizer_step.input_tokenizer
-        self._pieces = [tokenizer.encode(f" {value}", add_special_tokens=False) for value in range(-1, 256)]
-        self._end = tokenizer.encode(PROMPT_END, add_special_tokens=False)
-        # The longest task prompt that leaves room for the widest state and the end of the prompt.
-        window = (
-            self._tokenizer_step.max_length - self._state_dim * max(map(len, self._pieces)) - len(self._end)
-        )
-        longest = max(map(len, ids))
-        self._max_tokens = (
-            cfg.max_task_tokens
-            if cfg.max_task_tokens is not None
-            else min(window, longest + TASK_TOKEN_MARGIN)
-        )
-        if not 0 < self._max_tokens <= window:
-            raise ValueError(f"The task prompt must fit in the policy's prompt: at most {window} tokens.")
-        self._task_ids = self._known_tasks[exported]
-        if len(self._task_ids) > self._max_tokens:
-            limit = (
-                "of --max_task_tokens" if cfg.max_task_tokens is not None else "the policy's prompt leaves"
-            )
-            raise ValueError(
-                f"The task {exported!r} is {len(self._task_ids)} tokens long, more than the "
-                f"{self._max_tokens} {limit}."
-            )
-        too_long = [task for task, task_ids in self._known_tasks.items() if len(task_ids) > self._max_tokens]
-        if too_long:
-            logger.warning(
-                "Left out these known tasks, which are longer than %d tokens and which the bundle refuses: %s",
-                self._max_tokens,
-                too_long,
-            )
-            for task in too_long:
-                del self._known_tasks[task]
-
+        self.task = export_task(cfg, self._metadata, self.policy_name)
         self._frame = random_frame(self._features, self._generator)
         self._noise = torch.randn(
             policy_config.chunk_size, policy_config.max_action_dim, generator=self._generator
@@ -518,52 +477,48 @@ class PI05ExportRecipe(ExportRecipe):
             hold_linear_weights_in_bfloat16(vlm.multi_modal_projector)
         language_model = vlm.language_model
         embedding = language_model.embed_tokens
-        prompt = StatePrompt(
-            self._pieces,
-            self._end,
-            self._tokenizer_step.input_tokenizer.pad_token_id,
-            embedding.weight,
-            self._state_dim,
-            self._max_tokens,
-        )
-        task_inputs = self._task_inputs(self._task_ids, embedding.weight)
-        # The bundle looks the task's rows up in the full table, so the program drops it.
+        embed, task_inputs, task_names = self._embed(policy, embedding.weight, frame_names)
+        # The program holds only the rows of the table it reads, so it drops the table.
         language_model.embed_tokens = LookedUpEmbedding(embedding)
         del embedding
-        embed = PI05Embed(policy, self._tensor_preprocessor(), prompt, frame_names, self._visual)
-        self._check_prompt(embed)
         inputs = (*frame, *task_inputs)
         with torch.no_grad():
-            hidden, prefix_pad_masks = embed(*inputs)
-        names = [*frame_names, TASK_EMBEDDINGS, TASK_LENGTH]
-        yield self._part("embed", embed, inputs, names, ["prefix_embs", "prefix_pad_masks"])
-        del policy, vlm, language_model, embed, prompt, inputs
+            hidden, prefix_pad_masks, *step_extra = embed(*inputs)
+        names = [*frame_names, *task_names]
+        yield self._part(
+            "embed", embed, inputs, names, ["prefix_embs", "prefix_pad_masks", *self.step_inputs]
+        )
+        del policy, vlm, language_model, embed, inputs, task_inputs
 
         hidden_name = "prefix_embs"
         cache: dict[str, Tensor] = {}
-        depth = modeling_pi05.get_gemma_config(config.paligemma_variant).depth
+        depth = self._depth()
         for group, first in enumerate(range(0, depth, LANGUAGE_LAYERS_PER_PART)):
             layers = range(first, min(first + LANGUAGE_LAYERS_PER_PART, depth))
             module = PI05LanguageModelLayers(
                 self._load(*(f"{LANGUAGE_MODEL}.layers.{i}" for i in layers)).model, layers
             )
-            inputs = (hidden, prefix_pad_masks)
+            layer_inputs = (hidden, prefix_pad_masks)
             with torch.no_grad():
-                outputs = module(*inputs)
+                outputs = module(*layer_inputs)
             cache_names = [f"past_{kind}_{i}" for i in layers for kind in ("key", "value")]
             output_names = cache_names if module.last else [f"language_hidden_{group}", *cache_names]
             if not module.last:
                 hidden, *outputs = outputs
             cache.update(zip(cache_names, outputs, strict=True))
             yield self._part(
-                f"language_model_{group}", module, inputs, [hidden_name, "prefix_pad_masks"], output_names
+                f"language_model_{group}",
+                module,
+                layer_inputs,
+                [hidden_name, "prefix_pad_masks"],
+                output_names,
             )
-            del module, inputs, outputs
+            del module, layer_inputs, outputs
             hidden_name = output_names[0]
 
-        step = PI05Step(self._load(*STEP_MODULES).model, self._timesteps, self._dt)
-        cache_inputs = (prefix_pad_masks, *cache.values())
-        cache_names = ["prefix_pad_masks", *cache]
+        step = self._step(self._load(*self.step_modules).model)
+        cache_inputs = (prefix_pad_masks, *step_extra, *cache.values())
+        cache_names = ["prefix_pad_masks", *self.step_inputs, *cache]
         noise = self._noise.to(self._device)
         x_t = noise
         with torch.no_grad():
@@ -577,7 +532,7 @@ class PI05ExportRecipe(ExportRecipe):
             "step", step_names, ["x"], step_constants, start={"x": NOISE}
         )
         self._runs += step_runs
-        del step, step_inputs, cache, cache_inputs
+        del step, step_inputs, cache, cache_inputs, step_extra
 
         actions = ChunkActions(
             self.postprocessor,
@@ -585,13 +540,14 @@ class PI05ExportRecipe(ExportRecipe):
             cast("dict[str, PolicyFeature]", config.output_features)[ACTION].shape[0],
         )
         state = torch.from_numpy(self._frame[self._state_name]).to(self._device)
-        inputs, names = ((x_t, state), ["x", self._state_name])
+        action_inputs: tuple[Tensor, ...] = (x_t, state)
+        action_names = ["x", self._state_name]
         if not actions.reads_state:
             # A program takes only the inputs it reads.
-            inputs, names = inputs[:1], names[:1]
+            action_inputs, action_names = action_inputs[:1], action_names[:1]
         with torch.no_grad():
-            self._actions = actions(*inputs).cpu().numpy()
-        yield self._part("actions", actions, inputs, names, [ACTION])
+            self._actions = actions(*action_inputs).cpu().numpy()
+        yield self._part("actions", actions, action_inputs, action_names, [ACTION])
 
     def test_case(self) -> TestCase:
         """The random frame and noise, and the actions the parts compute for them in PyTorch."""
@@ -608,7 +564,7 @@ class PI05ExportRecipe(ExportRecipe):
         )
         case = TestCase(self._frame, self._noise.numpy(), self._actions, action_scale)
         if self._policy_config.dtype == torch.bfloat16 and whole_policy_fits(
-            self._model_file, self._device, "pi0.5", float32=True
+            self._model_file, self._device, self.policy_name, float32=True
         ):
             # In bfloat16, rounding moves the chain and the policy apart as much as a structural error does.
             recipe = self._float32_recipe()
@@ -619,34 +575,22 @@ class PI05ExportRecipe(ExportRecipe):
             self._check_against_policy(case)
         return case
 
-    def plan(self) -> RunPlan:
-        """The parts in order with the step run once per timestep, the timesteps, and the task's tokens."""
-        # The bundle writes the table from the CPU, so it is read there, without a copy on the device.
-        config = copy(self._policy_config)
-        config.device = "cpu"
-        policy = load_checkpoint_modules(PI05Policy, str(self._model_file), config, [EMBED_TOKENS])
-        table = policy.model.paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight.detach()
-        del policy
-        return RunPlan(
-            runs=self._runs,
-            constants=self._constants,
-            task_tokens=TaskTokenData(
-                TASK_PROMPT_OPS, self._tokenizer_file, table, self._known_tasks, self._max_tokens
-            ),
-        )
+    @abc.abstractmethod
+    def _embed(
+        self, policy: PI05Policy | PI0Policy, table: Tensor, frame_names: list[str]
+    ) -> tuple[nn.Module, tuple[Tensor, ...], list[str]]:
+        """The `embed` program, built from `policy` before the program drops the embedding `table`, and the
+        inputs, with their names, it takes after the frame."""
 
-    def _part(
-        self,
-        name: str,
-        module: nn.Module,
-        inputs: tuple[Tensor, ...],
-        input_names: list[str],
-        output_names: list[str],
-    ) -> Part:
-        self._runs.append(ProgramRun(name, name, input_names, output_names))
-        return Part(name, module, inputs, input_names, output_names)
+    @abc.abstractmethod
+    def _step(self, model: PI05Pytorch | PI0Pytorch) -> nn.Module:
+        """The denoising step, from the model with only the step's weights loaded."""
 
-    def _float32_recipe(self) -> PI05ExportRecipe:
+    def _depth(self) -> int:
+        """How many layers the language model has."""
+        return modeling_pi05.get_gemma_config(self._policy_config.paligemma_variant).depth
+
+    def _float32_recipe(self) -> PaliGemmaChainRecipe:
         """This recipe with the checkpoint in float32, on the same test frame and noise."""
         policy_config = copy(self._policy_config)
         policy_config.dtype = torch.float32
@@ -656,16 +600,140 @@ class PI05ExportRecipe(ExportRecipe):
         recipe._frame, recipe._noise = self._frame, self._noise
         return recipe
 
-    def _load(self, *modules: str) -> PI05Policy:
+    def _load(self, *modules: str) -> PI05Policy | PI0Policy:
         """The policy with only `modules`' weights read from the checkpoint; every other module is None."""
-        return load_checkpoint_modules(PI05Policy, str(self._model_file), self._policy_config, list(modules))
-
-    def _tensor_preprocessor(self) -> PolicyProcessorPipeline:
-        """The preprocessor without the steps that make the prompt text and tokenize it, which StatePrompt does."""
-        text_steps = (Pi05PrepareStateTokenizerProcessorStep, TokenizerProcessorStep)
-        return replace(
-            self.preprocessor, steps=[s for s in self.preprocessor.steps if not isinstance(s, text_steps)]
+        return load_checkpoint_modules(
+            self.policy_class, str(self._model_file), self._policy_config, list(modules)
         )
+
+    def _policy_actions(self, case: TestCase) -> np.ndarray | None:
+        """The whole policy's actions for the test case, when the policy fits in memory."""
+        if not whole_policy_fits(self._model_file, self._device, self.policy_name):
+            return None
+        if self._policy_config.dtype == torch.bfloat16:
+            logger.warning(
+                "Comparing the chained parts with the whole %s policy in bfloat16 instead, where rounding "
+                "hides small structural errors.",
+                self.policy_name,
+            )
+        with torch.device(self._device):
+            policy = self.policy_class.from_pretrained(
+                str(self._policy_config.pretrained_path),
+                config=self._policy_config,
+                revision=self._policy_config.pretrained_revision,
+            ).eval()
+        self.preprocessor.reset()
+        self.postprocessor.reset()
+        observation = prepare_observation_for_inference(dict(case.frame), self._device, self.task)
+        with torch.no_grad():
+            batch = self.preprocessor(observation)
+            noise = torch.from_numpy(case.noise).to(self._device)[None]
+            predicted = policy.predict_action_chunk(batch, noise=noise)[:, : self._steps]
+            expected = self.postprocessor(predicted)[0].float().cpu().numpy()
+        del policy
+        return expected
+
+
+class PI05ExportRecipe(PaliGemmaChainRecipe):
+    """pi0.5 as a chain of small programs that runs any task: see this module's documentation.
+
+    Args:
+        cfg (`ExportConfig`):
+            The `lerobot-export` configuration.
+    """
+
+    policy_class = PI05Policy
+    policy_name = "pi0.5"
+    step_modules = STEP_MODULES
+    text_steps = (Pi05PrepareStateTokenizerProcessorStep, TokenizerProcessorStep)
+
+    def __init__(self, cfg: ExportConfig) -> None:
+        from transformers.utils import cached_file
+
+        super().__init__(cfg)
+        self._state_dim = frame_shapes(self._features)[self._state_name][0]
+        # A dataset without episodes has no tasks.
+        tasks = None if self._metadata is None else self._metadata.tasks
+        dataset_tasks = [] if tasks is None else [str(t) for t in tasks.index]
+        known_tasks = list(dict.fromkeys([self.task, *dataset_tasks]))
+        # The policy's processor makes a prompt for an empty dataset task too, so only the exported one counts.
+        if not clean(TASK_PROMPT_OPS[:-1], self.task).strip():
+            raise ValueError(
+                f"The task {self.task!r} is empty once cleaned, so pi0.5's prompt holds no task."
+            )
+
+        self._tokenizer_step = self.preprocessor.get_steps(TokenizerProcessorStep)[0]
+        if self._tokenizer_step.tokenizer_name is None:
+            raise ValueError(
+                "pi0.5's tokenizer step names no tokenizer, so its tokenizer file cannot be copied."
+            )
+        self._tokenizer_file = Path(cached_file(self._tokenizer_step.tokenizer_name, "tokenizer.json"))
+        self._check_prompt_ops(known_tasks)
+        ids = tokenize(self._tokenizer_file, [clean(TASK_PROMPT_OPS, task) for task in known_tasks])
+        self._known_tasks = dict(zip(known_tasks, ids, strict=True))
+        tokenizer = self._tokenizer_step.input_tokenizer
+        self._pieces = [tokenizer.encode(f" {value}", add_special_tokens=False) for value in range(-1, 256)]
+        self._end = tokenizer.encode(PROMPT_END, add_special_tokens=False)
+        # The longest task prompt that leaves room for the widest state and the end of the prompt.
+        window = (
+            self._tokenizer_step.max_length - self._state_dim * max(map(len, self._pieces)) - len(self._end)
+        )
+        longest = max(map(len, ids))
+        self._max_tokens = (
+            cfg.max_task_tokens
+            if cfg.max_task_tokens is not None
+            else min(window, longest + TASK_TOKEN_MARGIN)
+        )
+        if not 0 < self._max_tokens <= window:
+            raise ValueError(f"The task prompt must fit in the policy's prompt: at most {window} tokens.")
+        self._task_ids = self._known_tasks[self.task]
+        if len(self._task_ids) > self._max_tokens:
+            limit = (
+                "of --max_task_tokens" if cfg.max_task_tokens is not None else "the policy's prompt leaves"
+            )
+            raise ValueError(
+                f"The task {self.task!r} is {len(self._task_ids)} tokens long, more than the "
+                f"{self._max_tokens} {limit}."
+            )
+        too_long = [task for task, task_ids in self._known_tasks.items() if len(task_ids) > self._max_tokens]
+        if too_long:
+            logger.warning(
+                "Left out these known tasks, which are longer than %d tokens and which the bundle refuses: %s",
+                self._max_tokens,
+                too_long,
+            )
+            for task in too_long:
+                del self._known_tasks[task]
+
+    def plan(self) -> RunPlan:
+        """The parts in order with the step run once per timestep, the timesteps, and the task's tokens."""
+        # The bundle writes the table from the CPU, so it is read there, without a copy on the device.
+        config = copy(self._policy_config)
+        config.device = "cpu"
+        policy = load_checkpoint_modules(PI05Policy, str(self._model_file), config, [EMBED_TOKENS])
+        table = policy.model.paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight.detach()
+        del policy
+        return replace(
+            super().plan(),
+            task_tokens=TaskTokenData(
+                TASK_PROMPT_OPS, self._tokenizer_file, table, self._known_tasks, self._max_tokens
+            ),
+        )
+
+    def _embed(
+        self, policy: PI05Policy | PI0Policy, table: Tensor, frame_names: list[str]
+    ) -> tuple[nn.Module, tuple[Tensor, ...], list[str]]:
+        """The frame and the task's rows in; the bundle looks the task's rows up in the full table."""
+        pad_id = self._tokenizer_step.input_tokenizer.pad_token_id
+        prompt = StatePrompt(self._pieces, self._end, pad_id, table, self._state_dim, self._max_tokens)
+        embed = PI05Embed(
+            cast(PI05Policy, policy), self._tensor_preprocessor(), prompt, frame_names, self._visual
+        )
+        self._check_prompt(embed)
+        return embed, self._task_inputs(self._task_ids, table), [TASK_EMBEDDINGS, TASK_LENGTH]
+
+    def _step(self, model: PI05Pytorch | PI0Pytorch) -> nn.Module:
+        return PI05Step(cast(PI05Pytorch, model), self._timesteps, self._dt)
 
     def _task_inputs(self, ids: list[int], table: Tensor) -> tuple[Tensor, Tensor]:
         """What the bundle gives the programs for a task: its prompt's embedding rows, padded, and their count."""
@@ -730,40 +798,3 @@ class PI05ExportRecipe(ExportRecipe):
                     "the state's numbers differently inside the prompt, so pi0.5 cannot be exported this way."
                 )
         self.preprocessor.reset()
-
-    def _check_against_policy(self, case: TestCase) -> None:
-        """Compare the test case with the whole policy's `predict_action_chunk`, when the policy fits in memory."""
-        if not whole_policy_fits(self._model_file, self._device, "pi0.5"):
-            return
-        if self._policy_config.dtype == torch.bfloat16:
-            logger.warning(
-                "Comparing the chained parts with the whole pi0.5 policy in bfloat16 instead, where rounding "
-                "hides small structural errors."
-            )
-        with torch.device(self._device):
-            policy = PI05Policy.from_pretrained(
-                str(self._policy_config.pretrained_path),
-                config=self._policy_config,
-                revision=self._policy_config.pretrained_revision,
-            ).eval()
-        self.preprocessor.reset()
-        self.postprocessor.reset()
-        observation = prepare_observation_for_inference(dict(case.frame), self._device, self.task)
-        with torch.no_grad():
-            batch = self.preprocessor(observation)
-            noise = torch.from_numpy(case.noise).to(self._device)[None]
-            predicted = policy.predict_action_chunk(batch, noise=noise)[:, : self._steps]
-            expected = self.postprocessor(predicted)[0].float().cpu().numpy()
-        del policy
-        error = float((np.abs(case.actions - expected) / case.action_scale).max())
-        logger.info(
-            "Test case against the whole policy: largest difference %.2e (tolerance %g)",
-            error,
-            self._policy_tolerance,
-        )
-        if not error <= self._policy_tolerance:
-            raise ValueError(
-                f"The chained parts compute other actions than pi0.5's predict_action_chunk ({error:.2e} > "
-                f"{self._policy_tolerance} in normalized units), so they do not export this checkpoint "
-                "correctly."
-            )
