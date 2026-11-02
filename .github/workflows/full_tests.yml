@@ -37,6 +37,17 @@ on:
 env:
   UV_VERSION: "0.11.30"
   PYTHON_VERSION: "3.12"
+  # ExecuTorch and Torch-TensorRT are not in uv.lock, which cannot hold ExecuTorch 1.6 until it is on PyPI. ExecuTorch's
+  # CUDA 13.2 build matches PyPI's torch 2.15.0; its 1.6 release candidate is on PyTorch's test index only, so replace
+  # this with `executorch==1.6.0` once that release is on PyPI. The index replaces a release candidate under the same
+  # name, so it is pinned by its hash. ExecuTorch's CUDA backend compiles kernels at export, with the CUDA compiler of
+  # `cuda-toolkit[nvcc]`, which pins nvcc, its device front end and its headers to one CUDA version (`nvidia-cuda-nvcc`
+  # alone lets the other two move to a newer CUDA, whose PTX this nvcc cannot assemble). This ExecuTorch has
+  # pytorch/executorch#24314, so the CUDA backend's tests run. Torch-TensorRT is not installed: no
+  # torch-tensorrt-executorch-runtime, which loads TensorRT programs, takes ExecuTorch 1.6.0 yet, so every TensorRT test
+  # would skip. Install both once one does.
+  EXECUTORCH_CUDA: "executorch @ https://download.pytorch.org/whl/test/cu132/executorch-1.6.0%2Bcu132-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=1e094431df451369c32fd2038fcbd1ac3ebc963380de0127b46212b332cb64af"
+  CUDA_COMPILER: "cuda-toolkit[nvcc]==13.2.2"
 
 # Ensures that only the latest action is built, canceling older runs.
 concurrency:
@@ -165,6 +176,66 @@ jobs:
         run: docker exec "$TEST_CONTAINER" pytest tests -vv --maxfail=10 -m gpu
       - name: Run end-to-end tests
         run: docker exec "$TEST_CONTAINER" make test-end-to-end
+      - name: Remove test container and image
+        if: always()
+        run: docker rm -f "$TEST_CONTAINER" && docker image rm -f "$TEST_IMAGE"
+
+  # This job exports tiny policies with ExecuTorch's CUDA backend and checks the bundles, on the image of GPU Tests with
+  # ExecuTorch installed over it (the CPU backends run in Fast Tests)
+  gpu-export-tests:
+    permissions:
+      contents: read
+    name: GPU Export Tests
+    runs-on:
+      group: aws-g6-4xlarge-plus
+    if: |
+      github.repository == 'huggingface/lerobot' && (
+        (github.event_name == 'pull_request_review' && github.event.review.state == 'approved' && github.event.pull_request.head.repo.fork == false) ||
+        github.event_name == 'push' ||
+        github.event_name == 'workflow_dispatch'
+      )
+    env:
+      HF_HOME: /home/user_lerobot/.cache/huggingface
+      HF_LEROBOT_HOME: /home/user_lerobot/.cache/huggingface/lerobot
+      TORCH_HOME: /home/user_lerobot/.cache/torch
+      TRITON_CACHE_DIR: /home/user_lerobot/.cache/triton
+      CUDA_HOME: /lerobot/.venv/lib/python3.12/site-packages/nvidia/cu13
+      # Not GPU Tests' names, since both jobs of a run can share a host.
+      TEST_IMAGE: lerobot-gpu-export:${{ github.run_id }}-${{ github.run_attempt }}
+      TEST_CONTAINER: lerobot-export-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          lfs: true
+          persist-credentials: false
+      - name: Login to Docker Hub
+        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
+        with:
+          username: ${{ secrets.DOCKERHUB_LEROBOT_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_LEROBOT_PASSWORD }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver: docker
+          cache-binary: false
+      - name: Build test image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./docker/Dockerfile.internal
+          tags: ${{ env.TEST_IMAGE }}
+          cache-from: type=registry,ref=cr.hf.co/lerobot/lerobot-images:latest-gpu
+          outputs: type=docker,compression=zstd,compression-level=3,oci-mediatypes=true
+      - name: Start test container
+        run: |
+          docker run -d --name "$TEST_CONTAINER" --gpus all --shm-size 16g -e CI -e GITHUB_ACTIONS \
+            -e HF_HOME -e HF_LEROBOT_HOME -e TORCH_HOME -e TRITON_CACHE_DIR -e CUDA_HOME "$TEST_IMAGE" sleep infinity
+      - name: Install ExecuTorch
+        run: docker exec "$TEST_CONTAINER" uv pip install "$EXECUTORCH_CUDA" "$CUDA_COMPILER"
+      # Every test of the CUDA backend skips when it cannot run, and a run of skips passes.
+      - name: Check that the CUDA backend can run
+        run: docker exec "$TEST_CONTAINER" python -c "from tests.export.backends import EXECUTORCH_CUDA; assert EXECUTORCH_CUDA"
+      - name: Run export tests on GPU
+        run: docker exec "$TEST_CONTAINER" pytest tests -vv --maxfail=10 -m "executorch and gpu"
       - name: Remove test container and image
         if: always()
         run: docker rm -f "$TEST_CONTAINER" && docker image rm -f "$TEST_IMAGE"
