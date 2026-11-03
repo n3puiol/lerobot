@@ -37,16 +37,10 @@ on:
 env:
   UV_VERSION: "0.11.30"
   PYTHON_VERSION: "3.12"
-  # ExecuTorch and Torch-TensorRT are not in uv.lock, which cannot hold ExecuTorch 1.6 until it is on PyPI. ExecuTorch's
-  # CUDA 13.2 build matches PyPI's torch 2.15.0; its 1.6 release candidate is on PyTorch's test index only, so replace
-  # this with `executorch==1.6.0` once that release is on PyPI. The index replaces a release candidate under the same
-  # name, so it is pinned by its hash. ExecuTorch's CUDA backend compiles kernels at export, with the CUDA compiler of
-  # `cuda-toolkit[nvcc]`, which pins nvcc, its device front end and its headers to one CUDA version (`nvidia-cuda-nvcc`
-  # alone lets the other two move to a newer CUDA, whose PTX this nvcc cannot assemble). This ExecuTorch has
-  # pytorch/executorch#24314, so the CUDA backend's tests run. Torch-TensorRT is not installed: no
-  # torch-tensorrt-executorch-runtime, which loads TensorRT programs, takes ExecuTorch 1.6.0 yet, so every TensorRT test
-  # would skip. Install both once one does.
-  EXECUTORCH_CUDA: "executorch @ https://download.pytorch.org/whl/test/cu132/executorch-1.6.0%2Bcu132-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=1e094431df451369c32fd2038fcbd1ac3ebc963380de0127b46212b332cb64af"
+  # GPU Export Tests installs ExecuTorch with the `export` extra. Its CUDA backend compiles kernels at export, with the
+  # CUDA compiler of `cuda-toolkit[nvcc]`, which pins nvcc, its device front end and its headers to one CUDA version
+  # (`nvidia-cuda-nvcc` alone lets the other two move to a newer CUDA, whose PTX this nvcc cannot assemble).
+  # Torch-TensorRT is not installed, so the TensorRT tests skip.
   CUDA_COMPILER: "cuda-toolkit[nvcc]==13.2.2"
 
 # Ensures that only the latest action is built, canceling older runs.
@@ -230,7 +224,9 @@ jobs:
           docker run -d --name "$TEST_CONTAINER" --gpus all --shm-size 16g -e CI -e GITHUB_ACTIONS \
             -e HF_HOME -e HF_LEROBOT_HOME -e TORCH_HOME -e TRITON_CACHE_DIR -e CUDA_HOME "$TEST_IMAGE" sleep infinity
       - name: Install ExecuTorch
-        run: docker exec "$TEST_CONTAINER" uv pip install "$EXECUTORCH_CUDA" "$CUDA_COMPILER"
+        run: |
+          docker exec "$TEST_CONTAINER" uv sync --locked --extra all --extra export
+          docker exec "$TEST_CONTAINER" uv pip install "$CUDA_COMPILER"
       # Every test of the CUDA backend skips when it cannot run, and a run of skips passes.
       - name: Check that the CUDA backend can run
         run: docker exec "$TEST_CONTAINER" python -c "from tests.export.backends import EXECUTORCH_CUDA; assert EXECUTORCH_CUDA"
