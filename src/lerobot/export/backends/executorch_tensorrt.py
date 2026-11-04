@@ -16,6 +16,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import logging
+import os
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -24,7 +28,20 @@ from ..configs import ExportBackendConfig
 from .executorch import EXECUTORCH, ExecuTorchConfig, cuda_partitioner, gpu_memory_config
 
 if TYPE_CHECKING:
+    from torch import Tensor, nn
     from torch.export import ExportedProgram
+
+# Model Optimizer's FP8 config already leaves the vision towers of vision-language models unquantized, by their usual
+# names. GR00T's export names its encoder `vision`. Model Optimizer 0.48 also quantizes the inputs of LayerNorm
+# layers, which its next release stops doing.
+FP8_KEPT = (
+    {"quantizer_name": "*vision*", "enable": False},
+    {"parent_class": "nn.LayerNorm", "quantizer_name": "*", "enable": False},
+)
+
+logger = logging.getLogger(__name__)
+
+MODELOPT_SKIP_CHECK = "MODELOPT_SKIP_WEIGHT_QUANT_CHECK"
 
 
 @ExportBackendConfig.register_subclass("executorch_tensorrt")
@@ -35,6 +52,10 @@ class ExecuTorchTensorRTConfig(ExecuTorchConfig):
     An operator TensorRT does not take runs on the GPU too, compiled by ExecuTorch's CUDA backend, which needs
     the CUDA compiler (`nvcc`) at export. A TensorRT engine runs only on the GPU model that built it, so export
     on the kind of board that will run the policy.
+
+    `--quantize=fp8` stores weights and activations in 8-bit floats, with scales NVIDIA Model Optimizer measures on
+    each part's own inputs at export. It needs a GPU of compute capability 8.9 or newer (Ada, Hopper, Blackwell,
+    Jetson Thor) and `pip install 'nvidia-modelopt>=0.48'`.
     """
 
     device = "cuda"
@@ -47,6 +68,42 @@ class ExecuTorchTensorRTConfig(ExecuTorchConfig):
     # TensorRT loads an engine only with the TensorRT version that built it, unless built version compatible.
     exact_runtime_modules = ("tensorrt",)
     packages = (EXECUTORCH, "torch_tensorrt[executorch]")
+    # The module registers `tensorrt::quantize_op`, which a part traced with --quantize=fp8 holds.
+    quantizations = {"fp8": "modelopt.torch.quantization"}
+
+    def quantized(
+        self, module: nn.Module, example_inputs: tuple[Tensor, ...], mode: str
+    ) -> contextlib.AbstractContextManager:
+        """Quantize `module` with Model Optimizer, calibrated on `example_inputs`, and return its export context."""
+        import torch
+
+        if torch.cuda.get_device_capability() < (8, 9):
+            raise ValueError(
+                f"--quantize={mode} needs a GPU of compute capability 8.9 or newer, not "
+                f"{torch.cuda.get_device_name()}."
+            )
+        try:
+            import modelopt.torch.quantization as mtq
+            from modelopt.torch.quantization.utils import export_torch_mode
+        except ImportError as error:
+            raise ImportError(
+                f"--quantize={mode} could not import NVIDIA Model Optimizer ({error}). If it is not "
+                "installed: pip install 'nvidia-modelopt>=0.48'"
+            ) from error
+        config = {**mtq.FP8_DEFAULT_CFG, "quant_cfg": [*mtq.FP8_DEFAULT_CFG["quant_cfg"], *FP8_KEPT]}
+        # Calibration leaves every layer in its outermost module's mode, and a part's wrapper may be in training mode.
+        module.eval()
+        with _parts_may_hold_nothing_to_quantize():
+            mtq.quantize(module, config, forward_loop=lambda part: part(*example_inputs))
+        # A quantizer that saw only zeros has a scale of 0, and TensorRT divides by it. ACT's latent input is such.
+        for name, quantizer in module.named_modules():
+            if not name.endswith("_quantizer") or not quantizer.is_enabled or quantizer.amax is None:
+                continue
+            if (quantizer.amax == 0).any():
+                quantizer.disable()
+        quantized = [n for n, m in module.named_modules() if n.endswith("weight_quantizer") and m.is_enabled]
+        logger.info("Quantized the weights of %d layers in %s", len(quantized), mode)
+        return export_torch_mode()
 
     def compile(self, program: ExportedProgram, path: Path) -> Path | None:
         """Compile `program` with Torch-TensorRT and save it as an ExecuTorch program.
@@ -88,3 +145,22 @@ class ExecuTorchTensorRTConfig(ExecuTorchConfig):
         )
         data = path.with_suffix(".ptd")
         return data if data.exists() else None
+
+
+@contextlib.contextmanager
+def _parts_may_hold_nothing_to_quantize() -> Iterator[None]:
+    """Let Model Optimizer quantize a part in which its config leaves no weight to quantize.
+
+    Model Optimizer 0.48 refuses such a model, to catch a config that matches nothing. A part of a policy is often one,
+    such as pi0.5's vision part, whose towers the config keeps, or a part with no linear layer. Its documented switch
+    for a pipeline stage without the targeted layers is an environment variable, set here only around the call.
+    """
+    previous = os.environ.get(MODELOPT_SKIP_CHECK)
+    os.environ[MODELOPT_SKIP_CHECK] = "1"
+    try:
+        yield
+    finally:
+        if previous is None:
+            del os.environ[MODELOPT_SKIP_CHECK]
+        else:
+            os.environ[MODELOPT_SKIP_CHECK] = previous
