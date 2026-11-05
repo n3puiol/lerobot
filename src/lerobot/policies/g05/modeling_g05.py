@@ -1814,7 +1814,13 @@ class G05Policy(PreTrainedPolicy):
         """Load the weights from a safetensors file."""
         # The file's tensors become the weights, so they are read on the policy's own device.
         device = resolve_safetensors_device(model.config.device)
-        state_dict = checkpoint.load_state_dict(device=device, backend="pread")
+        cast = model.config.dtype == torch.bfloat16 and torch.device(device).type == "cuda"
+        state_dict = {}
+        for name, tensor in checkpoint.tensors(device=device, backend="pread"):
+            if cast and tensor.is_floating_point():
+                # `G05Policy.to` casts too, but only once the whole float32 checkpoint is on the GPU.
+                tensor = tensor.to(torch.bfloat16)
+            state_dict[name] = tensor
         missing_keys, unexpected_keys = model.load_state_dict(state_dict, strict=False, assign=True)
         model.backend.materialize_runtime_buffers(device)
         remaining_meta = [name for name, parameter in model.named_parameters() if parameter.is_meta]
