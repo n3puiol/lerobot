@@ -644,6 +644,10 @@ class G05LiberoGripperStep(PolicyActionProcessorStep):
         )
         return action
 
+    def without_threshold(self) -> None:
+        """Nothing: the step is the threshold, which `lerobot-export`'s check leaves out (see `action_pipelines`)."""
+        return None
+
     def transform_features(
         self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
     ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
