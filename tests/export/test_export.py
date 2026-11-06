@@ -48,6 +48,7 @@ from lerobot.scripts.lerobot_export import export
 from lerobot.utils.constants import ACTION, OBS_IMAGE, OBS_STATE
 from tests.export.backends import (
     EXECUTORCH_VGF,
+    EXECUTORCH_VULKAN,
     GPU_BACKENDS,
     needs_executorch,
     needs_executorch_coreml,
@@ -57,6 +58,7 @@ from tests.export.backends import (
     needs_executorch_qnn_compiler,
     needs_executorch_tensorrt,
     needs_executorch_vgf,
+    needs_executorch_vulkan,
 )
 from tests.export.plugins import use_plugins
 from tests.export.tiny_act import IMAGE, save_checkpoint
@@ -1174,8 +1176,8 @@ def test_an_executorch_part_runs_at_export_the_way_a_bundle_loads_it(tmp_path):
     subprocess.run([sys.executable, "-c", RUN_PART, str(tmp_path)], check=True, timeout=300)
 
 
-def _runs_like_pytorch(config, delegate: bytes, tolerance: float, tmp_path) -> None:
-    """Compile a small model with `config`, then run it as a bundle does and compare with PyTorch."""
+def _runs_like_pytorch(config, delegate: bytes, tolerance: float, tmp_path) -> float:
+    """Compile a small model with `config`, run it as a bundle does, and return how far it is from PyTorch."""
     from lerobot.bundle.executorch import ExecuTorchProgram
 
     torch.manual_seed(0)
@@ -1186,8 +1188,9 @@ def _runs_like_pytorch(config, delegate: bytes, tolerance: float, tmp_path) -> N
     assert delegate in path.read_bytes()
     program = ExecuTorchProgram(path)
     (actual,) = program(x.numpy())
-    expected = model(x).detach().numpy()
-    np.testing.assert_allclose(program.to_numpy(actual), expected, rtol=tolerance, atol=tolerance)
+    actual, expected = program.to_numpy(actual), model(x).detach().numpy()
+    np.testing.assert_allclose(actual, expected, rtol=tolerance, atol=tolerance)
+    return float(np.abs(actual - expected).max())
 
 
 @needs_executorch_openvino
@@ -1263,6 +1266,7 @@ def supported_torch(monkeypatch):
     [
         ("executorch_qnn", "executorch.backends.qualcomm.utils.utils"),
         ("executorch_vgf", "executorch.runtime"),
+        ("executorch_vulkan", "executorch.runtime"),
     ],
 )
 def test_a_backend_checks_the_pytorch_version_before_importing_executorch(
@@ -1319,6 +1323,7 @@ class _VGFCompileSpec:
     ("backend", "error"),
     [
         ("executorch_vgf", "needs an ExecuTorch that runs VGF programs"),
+        ("executorch_vulkan", "needs ExecuTorch built with its Vulkan backend"),
     ],
 )
 @pytest.mark.usefixtures("supported_torch")
@@ -1338,6 +1343,7 @@ def test_a_gpu_backend_refuses_an_executorch_that_cannot_run_it(backend, error, 
     [
         ("executorch_vgf", "executorch.runtime", "runtime"),
         ("executorch_vgf", VGF_COMPILER, "VGF compiler"),
+        ("executorch_vulkan", "executorch.runtime", "runtime"),
     ],
 )
 @pytest.mark.usefixtures("supported_torch")
@@ -1426,6 +1432,47 @@ def test_executorch_vgf_lowers_bfloat16_parts_only_when_asked(bfloat16, tmp_path
     (actual,) = Runtime.get().load_program(path).load_method("forward").execute([x])
     # ExecuTorch's own tensor, since the tests load ExecuTorch as a bundle does (see conftest.py).
     torch.testing.assert_close(torch.from_dlpack(actual), expected, rtol=2e-2, atol=2e-2)
+
+
+@needs_executorch
+@pytest.mark.skipif(EXECUTORCH_VULKAN, reason="this ExecuTorch runs Vulkan programs")
+def test_executorch_vulkan_refuses_an_installed_executorch_that_cannot_run_it():
+    from lerobot.export.backends.executorch_vulkan import ExecuTorchVulkanConfig
+
+    with pytest.raises(ValueError, match="executorch_vulkan needs ExecuTorch built with its Vulkan backend"):
+        ExecuTorchVulkanConfig()
+
+
+@needs_executorch
+def test_executorch_vulkan_lowers_to_float16_only_when_asked(tmp_path, monkeypatch):
+    from lerobot.export.backends.executorch_vulkan import ExecuTorchVulkanConfig
+
+    # Not the real runtime: ExecuTorch's package lowers to Vulkan but cannot run the programs.
+    registry = SimpleNamespace(is_available=lambda name: True)
+    runtime = SimpleNamespace(Runtime=SimpleNamespace(get=lambda: SimpleNamespace(backend_registry=registry)))
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "executorch.runtime", runtime)
+        configs = {p: ExecuTorchVulkanConfig(compute_precision=p) for p in ("float32", "float16")}
+    program = torch.export.export(torch.nn.Linear(64, 64).eval(), (torch.randn(1, 64),))
+    compiled = {}
+    for precision, config in configs.items():
+        config.compile(program, tmp_path / f"{precision}.pte")
+        compiled[precision] = (tmp_path / f"{precision}.pte").read_bytes()
+    assert all(b"VulkanBackend" in data for data in compiled.values())
+    # The weights take most of the program, and in float16 half the bytes.
+    assert len(compiled["float16"]) < 0.75 * len(compiled["float32"])
+
+
+@needs_executorch_vulkan
+@pytest.mark.parametrize(("compute_precision", "tolerance"), [("float32", 1e-5), ("float16", 1e-2)])
+def test_executorch_vulkan_compiles_a_program_that_vulkan_runs(compute_precision, tolerance, tmp_path):
+    from lerobot.export.backends.executorch_vulkan import ExecuTorchVulkanConfig
+
+    config = ExecuTorchVulkanConfig(compute_precision=compute_precision)
+    difference = _runs_like_pytorch(config, b"VulkanBackend", tolerance, tmp_path)
+    if compute_precision == "float16":
+        # float16 rounds these values by 3.7e-4 (measured), more than a float32 program may differ by.
+        assert difference > 3e-5
 
 
 def test_export_writes_a_bundle_that_plays_like_pytorch_without_importing_torch(checkpoint, tmp_path):
