@@ -442,3 +442,12 @@ def test_restore_shared_text_weights_after_loading_boundary(config, boundary):
     policy.tie_weights()
     assert policy.text_encoder.shared.weight is policy.text_encoder.encoder.embed_tokens.weight
     assert not policy.text_encoder.shared.weight.requires_grad
+
+
+def test_the_export_checks_the_actions_before_the_toggle():
+    """The export checks a program on the actions before the toggle, which rounding alone can flip."""
+    from lerobot.policies.longwam.processor_longwam import LongWAMActionToggle
+
+    assert LongWAMActionToggle([6]).without_threshold() is None
+    unused = LongWAMActionToggle([])
+    assert unused.without_threshold() is unused

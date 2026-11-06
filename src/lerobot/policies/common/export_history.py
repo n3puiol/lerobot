@@ -68,10 +68,12 @@ class HistoryChunkRecipe(ActionChunkRecipe):
 
     def _make_case(self, frame: dict[str, np.ndarray]) -> TestCase:
         ticks = [frame, *self._random_ticks()[1:]]
-        _, shapes = self._history_reference(ticks, None)
+        actions, shapes = self._history_reference(ticks, None)
         self._noise_shape = (len(shapes), *shapes[0]) if shapes else None
         noise = self._random_noise()
-        actions, _ = self._history_reference(ticks, noise)
+        # A policy that draws nothing, such as Long-WAM with its seeded noise, needs no second run.
+        if noise is not None:
+            actions, _ = self._history_reference(ticks, noise)
         if not np.isfinite(actions).all():
             raise ValueError(
                 f"This {self.policy.config.type} policy computes actions that are not finite for random frames, "
