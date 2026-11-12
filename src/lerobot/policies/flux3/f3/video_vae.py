@@ -915,7 +915,6 @@ class ViTNormInference(nn.Module):
 # loaded from a local file / directory or a Hub repo, and never part of the policy's own
 # ``model.safetensors``.
 # ---------------------------------------------------------------------------------------------
-from .packing import padded_chunk_length  # noqa: E402
 from .runtime import random_init_  # noqa: E402
 
 VIDEO_VAE_WEIGHTS_FILENAME = "video_vae.safetensors"
@@ -934,13 +933,14 @@ def _note_attention(device_type: str) -> None:
 
 
 class VideoVAE:
-    """Frozen video VAE behind the encode/decode contract the packing code relies on.
+    """Frozen video VAE behind the encode/encode_task contract the packing code relies on.
 
-    ``encode`` takes ``(B, 3, T, H, W)`` in ``[-1, 1]`` with ``T == 1 (mod 4)`` and returns normalized
+    ``encode`` takes ``(B, 3, T, H, W)`` in ``[-1, 1]`` with ``T = 45 + 44 * n`` and returns normalized
     latents ``(B, 96, 1 + (T - 1) // 4, H // 32, W // 32)``. Encoding is chunked (45-frame chunks,
-    1-frame overlap, first latent of each later chunk dropped); shorter clips are padded by repeating
-    the last frame and trimmed back. ``packing.encode_video`` pads with black to the chunk length
-    *before* calling this, so training and deployment see the same latent distribution.
+    1-frame overlap, first latent of each later chunk dropped). ``packing.encode_video`` pads training
+    clips with black to that length before calling it. ``encode_task`` encodes a clip as it is,
+    unchunked: the frame checkpoint's conditioning frame at inference, history snapshots, and the
+    task-LoRA future clip.
     """
 
     def __init__(self, model: "ViTNormInference"):
@@ -953,22 +953,11 @@ class VideoVAE:
     @torch.inference_mode()
     def encode(self, video: Tensor) -> Tensor:
         _note_attention(video.device.type)
-        num_frames = video.shape[2]
-        if (num_frames - 1) % 4 != 0:
-            raise ValueError(
-                f"video VAE encode expects T == 1 (mod 4) frames, got T={num_frames}; "
-                "trim or pad the clip to the 4k+1 grid (e.g. 45, 49, 121)"
-            )
-        chunk = self._model.chunk_size_frames
-        padded = padded_chunk_length(num_frames, chunk)
-        if padded > num_frames:
-            tail = video[:, :, -1:].expand(-1, -1, padded - num_frames, -1, -1)
-            video = torch.cat([video, tail], dim=2)
-        return self._model.min_chunk_enc(video, target_num_frames=num_frames)
+        return self._model.min_chunk_enc(video)
 
     @torch.inference_mode()
     def encode_task(self, video: Tensor) -> Tensor:
-        """Native task-LoRA encoding: independent snapshots/future clip, without DROID black padding."""
+        """Unchunked, unpadded encoding: single frames and the task-LoRA future clip."""
         _note_attention(video.device.type)
         return self._model.encode(video, chunked_encode=False)
 
