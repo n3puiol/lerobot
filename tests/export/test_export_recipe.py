@@ -28,6 +28,7 @@ from torch import Tensor
 
 import lerobot.export.recipe as recipe_module
 import lerobot.policies.factory as factory
+from lerobot.bundle.manifest import CONTINUOUS_ACTIONS
 from lerobot.configs.types import FeatureType, PolicyFeature
 from lerobot.export.recipe import (
     BFLOAT16_STEPS_TOLERANCE,
@@ -35,6 +36,7 @@ from lerobot.export.recipe import (
     FLOAT32_TOLERANCE,
     ActionChunkRecipe,
     ExportRecipe,
+    PostprocessedActions,
     ProgramCheck,
     ReplayDraws,
     export_task,
@@ -59,12 +61,16 @@ def make(
     task: str = "",
     extra_step: ProcessorStep | None = None,
     recipe_class: type[ActionChunkRecipe] = ActionChunkRecipe,
+    action_step: ProcessorStep | None = None,
 ) -> ActionChunkRecipe:
+    """The recipe of a tiny ACT, with `extra_step` first in its preprocessor and `action_step` after its unnormalizer."""
     torch.manual_seed(0)
     config = act_config()
     preprocessor, postprocessor = make_pre_post_processors(config, dataset_stats=STATS)
     if extra_step is not None:
         preprocessor.steps.insert(0, extra_step)
+    if action_step is not None:
+        postprocessor.steps.insert(1, action_step)
     return recipe_class(policy_class(config).eval(), preprocessor, postprocessor, export_config(task))
 
 
@@ -342,12 +348,83 @@ def test_recipe_refuses_a_policy_that_computes_another_chunk_each_time():
         make(UniformDrawACT)
 
 
+class RerunRoundingACT(ACTPolicy):
+    """ACT whose every other chunk rounds about 8 float32 steps the other way, as a kernel may between runs."""
+
+    def predict_action_chunk(self, batch: dict[str, Tensor]) -> Tensor:
+        self.calls = getattr(self, "calls", 0) + 1
+        actions = super().predict_action_chunk(batch)
+        return actions * (1 + 1e-6) if self.calls % 2 else actions
+
+
+def test_recipe_takes_a_policy_whose_rerun_differs_by_rounding():
+    make(RerunRoundingACT)
+
+
+class LastActionSign(ProcessorStep):
+    """Turns the last action into -1 or 1 at `threshold`, as a LIBERO gripper step does."""
+
+    def __init__(self, threshold: float):
+        self.threshold = threshold
+
+    def __call__(self, transition):
+        action = transition[TransitionKey.ACTION].clone()
+        action[..., -1] = torch.where(action[..., -1] > self.threshold, 1.0, -1.0)
+        return {**transition, TransitionKey.ACTION: action}
+
+    def without_threshold(self):
+        return None
+
+    def transform_features(self, features):
+        return features
+
+
 def test_a_policy_without_a_threshold_step_keeps_its_one_output_and_test_case():
     recipe = make()
     case = recipe.test_case()
     assert case.continuous_actions is None and case.actions_mask is None
     [part] = recipe.parts()
     assert part.outputs == [ACTION]
+
+
+def test_the_test_case_holds_the_actions_without_the_threshold_and_where_the_played_ones_are_compared():
+    """The program also returns the actions without the threshold step, which the bundle's check compares. Its
+    played actions are compared only away from the threshold: the first action's gripper sits on it."""
+    plain = make().test_case()
+    recipe = make(action_step=LastActionSign(float(plain.actions[0, -1])))
+    case = recipe.test_case()
+    np.testing.assert_array_equal(case.continuous_actions, plain.actions)
+    np.testing.assert_array_equal(
+        case.actions[:, -1], np.where(plain.actions[:, -1] > plain.actions[0, -1], 1, -1)
+    )
+    assert (
+        case.actions_mask[:, :-1].all() and not case.actions_mask[0, -1] and case.actions_mask[1:, -1].all()
+    )
+    np.testing.assert_array_equal(case.action_scale, plain.action_scale)
+    [part] = recipe.parts()
+    assert part.outputs == [ACTION, CONTINUOUS_ACTIONS]
+    with torch.no_grad():
+        actions, continuous = part.module(*part.example_inputs)
+    np.testing.assert_array_equal(actions.numpy(), case.actions)
+    np.testing.assert_array_equal(continuous.numpy(), case.continuous_actions)
+
+
+def test_a_program_held_to_the_tolerance_is_checked_on_its_actions_without_the_threshold(monkeypatch):
+    plain = make().test_case()
+    step = LastActionSign(float(np.median(plain.actions[:, -1])))
+    recipe = make(action_step=step, recipe_class=InexactStepsRecipe)
+    recipe.edit = lambda steps: steps
+    forward = PostprocessedActions.forward
+
+    def wrong_gripper(self, chunk):
+        actions, continuous = forward(self, chunk)
+        continuous = continuous.clone()
+        continuous[..., -1] += 100.0
+        return actions, continuous
+
+    monkeypatch.setattr(PostprocessedActions, "forward", wrong_gripper)
+    with pytest.raises(ValueError, match="more than the tolerance"):
+        list(recipe.parts())
 
 
 class NoChunkSpecACT(ACTPolicy):
@@ -374,6 +451,38 @@ def test_recipe_refuses_a_policy_whose_actions_are_not_finite(monkeypatch, value
     monkeypatch.setattr(NonFiniteACT, "value", value)
     with pytest.raises(ValueError, match="computes actions that are not finite"):
         make(NonFiniteACT)
+
+
+def tie_on_the_first_state(monkeypatch, frames: int = 1, jump: float = 10.0) -> list[np.ndarray]:
+    """Make the actions jump by `jump` when the state comes within 1 percent of one of the first `frames` states
+    the policy computed, without being equal: like two gripper commands that nearly tie there. Returns those
+    states."""
+    reference = ActionChunkRecipe._reference
+    states: list[np.ndarray] = []
+
+    def tied(self, frame, noise):
+        actions = reference(self, frame, noise)
+        state = frame[OBS_STATE]
+        near = any(not np.array_equal(state, s) and np.allclose(state, s, rtol=0.01) for s in states)
+        if not near and len(states) < frames and not any(np.array_equal(state, s) for s in states):
+            states.append(state.copy())
+        return actions + jump if near else actions
+
+    monkeypatch.setattr(ActionChunkRecipe, "_reference", tied)
+    return states
+
+
+@pytest.mark.parametrize("jump", [10.0, float("nan")])
+def test_the_test_case_skips_a_frame_where_rounding_moves_the_actions(monkeypatch, jump):
+    states = tie_on_the_first_state(monkeypatch, jump=jump)
+    case = make(NoisyACT).test_case()
+    assert not np.array_equal(case.frame[OBS_STATE], states[0])
+
+
+def test_recipe_refuses_a_policy_that_ties_on_every_frame(monkeypatch):
+    tie_on_the_first_state(monkeypatch, frames=recipe_module.TEST_FRAME_DRAWS)
+    with pytest.raises(ValueError, match="plays other actions once its inputs move by one rounding step"):
+        make(NoisyACT)
 
 
 def test_replayed_draws_read_the_noise_in_order():
