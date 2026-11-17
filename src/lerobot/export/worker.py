@@ -23,7 +23,6 @@ write.
 """
 
 import contextlib
-import copy
 import importlib
 import json
 import logging
@@ -53,7 +52,12 @@ from lerobot.utils.robot_utils import MOTOR_CHANNEL_SUFFIXES
 from . import backends  # noqa: F401
 from .bundle import write_bundle
 from .configs import ExportBackendConfig, ExportConfig
-from .recipe import PROGRAM_FLOOR_FACTOR, Part, ProgramCheck, reduced_bfloat16_reductions
+from .recipe import (
+    PROGRAM_FLOOR_FACTOR,
+    Part,
+    ProgramCheck,
+    reduced_bfloat16_reductions,
+)
 
 # By name: run with `python -m`, this module is `__main__`, which is not a LeRobot logger.
 logger = logging.getLogger("lerobot.export.worker")
@@ -136,13 +140,11 @@ def _trace(cfg: ExportConfig, request: dict[str, Any]) -> dict[str, Any]:
     # Made the way the output folder it becomes would be, so the bundle gets the usual permissions.
     folder.mkdir()
     traced.mkdir(mode=0o700)
-    recipe_cfg = cfg
-    if cfg.quantize is not None:
-        # The recipe compares its parts with the policy as it does without --quantize, so only the
-        # bundle's check of its test case takes the --tolerance.
-        recipe_cfg = copy.copy(cfg)
-        recipe_cfg.tolerance = None
-    recipe = get_export_recipe_class(cast(PreTrainedConfig, cfg.policy)).load(recipe_cfg)
+    recipe = get_export_recipe_class(cast(PreTrainedConfig, cfg.policy)).load(cfg)
+    if cfg.backend.tf32 and not recipe.tf32:
+        logger.info("The %s recipe keeps its programs in float32, without TF32.", recipe.config.type)
+        # The compile steps take the backend's settings from this step.
+        cfg.backend = cfg.backend.without_tf32()
     programs: dict[str, ProgramFiles] = {}
     runs: list[ProgramRun] = []
     checks: list[str] = []
@@ -205,7 +207,7 @@ def _trace(cfg: ExportConfig, request: dict[str, Any]) -> dict[str, Any]:
         task=recipe.task,
         action_names=_robot_action_names(getattr(recipe.config, "action_feature_names", None)),
         action_scale=test_case.action_scale.tolist(),
-        tolerance=recipe.tolerance if cfg.quantize is None else cast(float, cfg.tolerance),
+        tolerance=recipe.bundle_tolerance,
         target=cfg.backend.target(),
         runtime_versions=runtime_versions(cfg.backend.runtime_modules),
         exact_runtime_modules=list(cfg.backend.exact_runtime_modules),
@@ -303,9 +305,9 @@ def main() -> None:
     # The trace step learns the level from the command line it parses.
     set_log_level(request.get("log_level", "INFO"))
     register_third_party_plugins(kinds=("policy", "backend"))
-    # The test case is the policy's float32 arithmetic, and the compiled programs must match it. TF32, which
-    # PyTorch uses for cuDNN convolutions by default, moves a float32 policy's actions by about 1e-3 of their
-    # spread, in the test case and in kernels a compiler builds from PyTorch's.
+    # The test case is the policy's float32 arithmetic, which a bundle is checked against with TF32 programs or
+    # without. TF32, which PyTorch uses for cuDNN convolutions by default, moves a float32 policy's actions by about
+    # 1e-3 of their spread, in the test case and in kernels a compiler builds from PyTorch's.
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     result = STEPS[request["step"]](request)

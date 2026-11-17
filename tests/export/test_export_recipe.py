@@ -34,6 +34,7 @@ from lerobot.export.recipe import (
     BFLOAT16_STEPS_TOLERANCE,
     BFLOAT16_TOLERANCE,
     FLOAT32_TOLERANCE,
+    TF32_TOLERANCE_DIVISOR,
     ActionChunkRecipe,
     ExportRecipe,
     PostprocessedActions,
@@ -62,6 +63,7 @@ def make(
     extra_step: ProcessorStep | None = None,
     recipe_class: type[ActionChunkRecipe] = ActionChunkRecipe,
     action_step: ProcessorStep | None = None,
+    tf32: bool = False,
 ) -> ActionChunkRecipe:
     """The recipe of a tiny ACT, with `extra_step` first in its preprocessor and `action_step` after its unnormalizer."""
     torch.manual_seed(0)
@@ -71,7 +73,9 @@ def make(
         preprocessor.steps.insert(0, extra_step)
     if action_step is not None:
         postprocessor.steps.insert(1, action_step)
-    return recipe_class(policy_class(config).eval(), preprocessor, postprocessor, export_config(task))
+    cfg = export_config(task)
+    cfg.backend.tf32 = tf32
+    return recipe_class(policy_class(config).eval(), preprocessor, postprocessor, cfg)
 
 
 class TaskCodes(ProcessorStep):
@@ -422,6 +426,18 @@ def test_the_test_case_holds_the_actions_without_the_threshold_and_where_the_pla
         actions, continuous = part.module(*part.example_inputs)
     np.testing.assert_array_equal(actions.numpy(), case.actions)
     np.testing.assert_array_equal(continuous.numpy(), case.continuous_actions)
+
+
+def test_a_threshold_is_compared_only_beyond_the_tolerance_of_the_bundles_check():
+    """TF32 programs get a larger tolerance in the bundle's check than the recipe's checks, so a gripper that close
+    to its threshold is left out, or TF32's rounding would flip it and the bundle would be refused."""
+    plain = make().test_case()
+    # 1e-3 normalized units from the second action's gripper: past 2e-05, within the TF32 tolerance.
+    step = LastActionSign(float(plain.actions[1, -1] - 1e-3 * plain.action_scale[-1]))
+    assert make(action_step=step).test_case().actions_mask[1, -1]
+    recipe = make(action_step=step, tf32=True)
+    assert recipe.bundle_tolerance == BFLOAT16_TOLERANCE / TF32_TOLERANCE_DIVISOR
+    assert not recipe.test_case().actions_mask[1, -1]
 
 
 def test_a_program_held_to_the_tolerance_is_checked_on_its_actions_without_the_threshold(monkeypatch):

@@ -505,6 +505,9 @@ class PraxisExportRecipe(ActionChunkRecipe):
     # moved them by about 1.0, so `velocity` and `decoder` are also checked on their own, and the test case only
     # catches a bundle that runs its parts far wrong: zeroed velocities moved the actions by 3.9 and swapped cameras by 1.6.
     bfloat16_tolerance = 1.0
+    # The mixture-of-experts router scores in float32 and keeps its top experts, and TF32's rounding could keep
+    # others, so the programs stay float32, as the policy does (`modeling_praxis._praxis_numerics`).
+    tf32 = False
     policy: PraxisPolicy
 
     @classmethod

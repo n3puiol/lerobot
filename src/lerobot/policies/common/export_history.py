@@ -84,7 +84,7 @@ class HistoryChunkRecipe(ActionChunkRecipe):
             TestCase(stacked, noise, actions, self._action_scale(self._predicted_width)),
             lambda postprocess: self._history_reference(ticks, noise, postprocess)[0],
             self.postprocessor,
-            self.tolerance,
+            self.bundle_tolerance,
         )
 
     def plan(self) -> RunPlan:

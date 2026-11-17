@@ -356,7 +356,7 @@ class G05ExportRecipe(ChainRecipe):
                 return postprocess(x_t[None])[0, : self._steps].float().cpu().numpy()
 
         case = TestCase(self._frame, self._noise.numpy(), played, action_scale)
-        self._case = with_continuous_actions(case, reference, self.postprocessor, self.tolerance)
+        self._case = with_continuous_actions(case, reference, self.postprocessor, self.bundle_tolerance)
         self._check_against_policy(self._case)
 
         # A part whose TensorRT build does not fit the free host memory is built as several engines, one after

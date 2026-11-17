@@ -40,6 +40,7 @@ from lerobot.policies.lawam.processor_lawam import (  # noqa: E402
 from lerobot.policies.lawam.vlas import lawam  # noqa: E402
 from lerobot.policies.lawam.vlas.qwen3vl import remove_lm_head  # noqa: E402
 from lerobot.utils.constants import ACTION, OBS_STATE  # noqa: E402
+from tests.export.recipe_config import export_config  # noqa: E402
 from tests.policies.common.qwen3_vl_helpers import IMAGE_TOKEN_ID, tiny_qwen3_vl_config  # noqa: E402
 
 PLACEHOLDER_TOKEN = 20
@@ -129,9 +130,7 @@ def make_recipe(monkeypatch: pytest.MonkeyPatch, use_state: bool = True) -> Expo
     preprocessor, postprocessor = make_lawam_pre_post_processors(config, dataset_meta=SimpleNamespace(fps=10))
     (step,) = (step for step in preprocessor.steps if isinstance(step, LaWAMQwenInputsProcessorStep))
     step._processor, step._placeholder_token_id = Processor(step.placeholder_token), PLACEHOLDER_TOKEN
-    cfg = SimpleNamespace(
-        backend=SimpleNamespace(device="cpu"), seed=0, dataset=None, task="pick up the cube", tolerance=None
-    )
+    cfg = export_config("pick up the cube")
     return LaWAMExportRecipe(LaWAMPolicy(config).eval(), preprocessor, postprocessor, cfg)
 
 

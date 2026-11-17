@@ -17,6 +17,6 @@ from types import SimpleNamespace
 
 def export_config(task: str = "", device: str = "cpu", **fields) -> SimpleNamespace:
     """What `lerobot-export` hands a recipe, for a recipe built in the test's process."""
-    return SimpleNamespace(
-        backend=SimpleNamespace(device=device), seed=0, dataset=None, task=task, tolerance=None, **fields
-    )
+    fields = {"quantize": None, **fields}
+    backend = SimpleNamespace(device=device, tf32=False)
+    return SimpleNamespace(backend=backend, seed=0, dataset=None, task=task, tolerance=None, **fields)

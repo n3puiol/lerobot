@@ -73,6 +73,12 @@ BFLOAT16_TOLERANCE = 0.075
 # TensorRT bundle differed from its test case by 0.079 on an H100, where another kernel moved it by 0.076. Another
 # attention kernel moves Wall-OSS 0.5's actions by up to 0.16.
 BFLOAT16_STEPS_TOLERANCE = 0.2
+# TF32 rounds the inputs of float32 matrix products and convolutions to 10 bits of mantissa, 3 more than bfloat16
+# keeps. With it, float32 TensorRT bundles of pi0 and pi0.5 differed from their test case 12 to 30 times less than
+# their bfloat16 bundles, so the TF32 tolerance is a recipe's bfloat16 tolerance divided by this: 4.7e-3 by default.
+# ACT's TF32 bundles differed by up to 1.5e-3, where a zeroed attention head moved its actions by 8.2e-3 and a layer
+# scaled by 1% by 7.0e-3.
+TF32_TOLERANCE_DIVISOR = 16
 # A part checked on its own (`ProgramCheck`) may differ from PyTorch by this many times what rounding alone moves
 # it. Correct LingBot-VA programs from TensorRT and ExecuTorch's CUDA backend measured up to 1.85 times; a wrong
 # attention head size, swapped keys and values, a skipped layer or a zeroed output measured 9 to 830 times.
@@ -681,14 +687,23 @@ class ExportRecipe(abc.ABC):
           takes.
         - **task** (`str | None`) -- The task the parts hold, or `None` when none was given and the policy
           reads none.
-        - **tolerance** (`float`) -- The largest allowed action difference on the test case, in normalized
-          action units.
+        - **tolerance** (`float`) -- The largest allowed action difference of the recipe's own checks, in
+          normalized action units.
+        - **bundle_tolerance** (`float`) -- The largest allowed action difference of the bundle's check of the
+          test case, which the masks of thresholded actions are measured at (see `_set_tolerances`).
         - **bfloat16_tolerance** (`float`) -- The default tolerance of a bfloat16 or float16 checkpoint. A
           recipe whose policy measured more raises it, such as pi0.5's to `BFLOAT16_STEPS_TOLERANCE` for its ten
           bfloat16 denoising steps.
+        - **tf32** (`bool`) -- Whether the programs may round float32 products to TF32 when the backend does
+          (`ExportBackendConfig.tf32`). The bundle's check of a float32 checkpoint then allows
+          `bfloat16_tolerance`, at most `BFLOAT16_STEPS_TOLERANCE`, divided by `TF32_TOLERANCE_DIVISOR`; the
+          recipe's own checks, which compare PyTorch with PyTorch, keep `tolerance`. A recipe whose choices TF32's
+          rounding can flip, such as TD-MPC's planner or pi0-FAST's token decoder, sets it to False, and its
+          programs stay float32.
     """
 
     bfloat16_tolerance: float = BFLOAT16_TOLERANCE
+    tf32: bool = True
 
     @classmethod
     def load(cls, cfg: ExportConfig) -> ExportRecipe:
@@ -713,11 +728,21 @@ class ExportRecipe(abc.ABC):
         self.cfg = cfg
         self.config: PreTrainedConfig = policy.config
         self.task: str | None = None
-        self.tolerance = (
-            cfg.tolerance
-            if cfg.tolerance is not None
-            else _default_tolerance(policy, self.bfloat16_tolerance)
-        )
+        self._set_tolerances(cfg, _default_tolerance(policy, self.bfloat16_tolerance))
+
+    def _set_tolerances(self, cfg: ExportConfig, default: float) -> None:
+        """Set `tolerance`, `cfg`'s or `default`, and `bundle_tolerance`, which may be larger.
+
+        The backend quantizes a part only when it traces it, after the recipe compared the unquantized part with
+        the policy, so with `--quantize` only the bundle's check takes `--tolerance`. Programs that round to TF32
+        get the bundle tolerance `tf32` describes.
+        """
+        self.tolerance = default if cfg.tolerance is None or cfg.quantize is not None else cfg.tolerance
+        self.bundle_tolerance = self.tolerance if cfg.tolerance is None else cfg.tolerance
+        if cfg.tolerance is None and cfg.backend.tf32 and self.tf32:
+            # A recipe that loosens its bfloat16 tolerance further allows for bfloat16's rounding, which TF32 lacks.
+            base = min(self.bfloat16_tolerance, BFLOAT16_STEPS_TOLERANCE)
+            self.bundle_tolerance = max(self.tolerance, base / TF32_TOLERANCE_DIVISOR)
 
     def _read_features(self, policy_config: PreTrainedConfig) -> None:
         """Seed the random test frames, and read the frame the robot sends, which the bundle's config names."""
@@ -1036,7 +1061,7 @@ class ActionChunkRecipe(ExportRecipe):
             TestCase(frame, noise, actions if len(pipelines) == 1 else self._reference(frame, noise), scale),
             functools.partial(self._reference, frame, noise),
             self.postprocessor,
-            self.tolerance,
+            self.bundle_tolerance,
         )
 
     def _action_scale(self, width: int) -> np.ndarray:

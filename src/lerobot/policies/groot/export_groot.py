@@ -176,7 +176,7 @@ class GrootExportRecipe(ChainRecipe):
         self._generator = torch.Generator().manual_seed(cfg.seed)
         bfloat16 = config.use_bf16 or config.dtype == torch.bfloat16
         default_tolerance = self.bfloat16_tolerance if bfloat16 else FLOAT32_TOLERANCE
-        self.tolerance = cfg.tolerance if cfg.tolerance is not None else default_tolerance
+        self._set_tolerances(cfg, default_tolerance)
         self.task = export_task(cfg, self._metadata, "GR00T")
         features = self._robot_features(config)
         visual = {name for name, f in features.items() if f.type is FeatureType.VISUAL}
@@ -438,7 +438,9 @@ class GrootExportRecipe(ChainRecipe):
                 with torch.no_grad():
                     return module(inputs[0] + shift, *inputs[1:])[0].float().cpu().numpy()
 
-            self._actions_mask = actions_mask(play, self._actions, self._continuous_actions, self.tolerance)
+            self._actions_mask = actions_mask(
+                play, self._actions, self._continuous_actions, self.bundle_tolerance
+            )
         if isinstance(module, _N17ChunkActions):
             self._check_n17_decode(actions)
         yield self._part("actions", module, inputs, names, module.outputs)
