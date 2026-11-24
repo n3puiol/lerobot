@@ -23,7 +23,7 @@ import os
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from ..configs import ExportBackendConfig
 from .executorch import EXPORT_EXTRA, ExecuTorchConfig, cuda_partitioner, gpu_memory_config
@@ -78,6 +78,11 @@ class ExecuTorchTensorRTConfig(ExecuTorchConfig):
     a Jetson Thor). Its actions move, so the bundle's check allows for it, and a recipe whose choices TF32's
     rounding can flip keeps float32: see `ExportRecipe.tf32`. `False` keeps float32 math in float32, held to the
     float32 tolerance."""
+
+    optimization_level: Literal[0, 1, 2, 3, 4, 5] | None = None
+    """How hard TensorRT searches for fast kernels when it builds an engine, from 0 to 5. `None` (the default)
+    keeps TensorRT's own, 3. A lower level builds faster and with less memory, and its engines may run slower:
+    on a Jetson Orin Nano, evo1's largest engine ran out of memory at the default level and built at 0."""
 
     def without_tf32(self) -> ExecuTorchTensorRTConfig:
         """These settings with `tf32` off."""
@@ -146,6 +151,8 @@ class ExecuTorchTensorRTConfig(ExecuTorchConfig):
             # backend reads stays, since Torch-TensorRT frees only what no graph outside TensorRT reads.
             "release_weights_after_build": True,
         }
+        if self.optimization_level is not None:
+            options["optimization_level"] = self.optimization_level
         for name in compile_options or {}:
             # A recipe's setting must not silently replace the user's flags or what an ExecuTorch program needs.
             if name in options or name in ("output_format", "arg_inputs", "save_options"):

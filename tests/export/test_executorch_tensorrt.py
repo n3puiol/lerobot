@@ -178,6 +178,15 @@ def test_tf32_off_keeps_float32_math_in_float32(monkeypatch, tmp_path):
     assert seen["disable_tf32"] is True
 
 
+def test_a_set_optimization_level_goes_to_torch_tensorrt(monkeypatch, tmp_path):
+    from lerobot.export.backends.executorch_tensorrt import ExecuTorchTensorRTConfig
+
+    seen = {}
+    use_fake_tensorrt(monkeypatch, lambda program, arg_inputs, **options: seen.update(options))
+    ExecuTorchTensorRTConfig(optimization_level=0).compile(linear_program(), tmp_path / "model.pte")
+    assert seen["optimization_level"] == 0
+
+
 def test_a_parts_compile_options_go_to_torch_tensorrt_with_the_backends_own(monkeypatch, tmp_path):
     from lerobot.export.backends.executorch_tensorrt import ExecuTorchTensorRTConfig
 
