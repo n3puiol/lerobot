@@ -14,6 +14,7 @@ pytest.importorskip("tokenizers")
 from lerobot.bundle.engine import BundleEngine  # noqa: E402
 from lerobot.bundle.manifest import NOISE, Bundle  # noqa: E402
 from lerobot.configs import PreTrainedConfig  # noqa: E402
+from lerobot.export.backends.executorch_tensorrt import ExecuTorchTensorRTConfig  # noqa: E402
 from lerobot.export.recipe import action_pipelines, load_policy  # noqa: E402
 from lerobot.policies.g05.export_g05 import G05Actions, G05ExportRecipe  # noqa: E402
 from lerobot.scripts.lerobot_export import export  # noqa: E402
@@ -105,6 +106,18 @@ def test_each_program_holds_only_the_weights_it_runs(checkpoint):
         held = {t.data_ptr() for t in tensors if isinstance(t, torch.Tensor)} & weights
         assert held == {p.data_ptr() for p in part.module.parameters()}, part.name
         assert not (held & vision and held & action_expert), part.name
+
+
+@pytest.mark.parametrize("tensorrt", [True, False], ids=["tensorrt", "other_backend"])
+def test_tensorrt_may_split_the_prefix_and_step_builds(checkpoint, tensorrt):
+    """Only with TensorRT, since only `executorch_tensorrt` reads compile options."""
+    recipe = G05ExportRecipe.load(recipe_config(checkpoint))
+    if tensorrt:
+        recipe.cfg.backend = ExecuTorchTensorRTConfig()
+    options = {part.name: part.compile_options for part in recipe.parts()}
+    expected = {"enable_resource_partitioning": True} if tensorrt else {}
+    assert options["prefix"] == expected
+    assert options["step"] == expected
 
 
 def test_the_checks_hold_every_played_step_before_the_gripper_snaps(checkpoint):
