@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import importlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
@@ -66,21 +66,27 @@ def lower(
     path: Path,
     compile_config: EdgeCompileConfig | None = None,
     backend_config: ExecutorchBackendConfig | None = None,
+    *,
+    transform: Callable[[ExportedProgram], ExportedProgram] | None = None,
 ) -> ExecutorchProgramManager:
     """Lower `program` with `partitioner`, what it computes from constants alone folded first, into `path`.
 
     An op that just builds a constant, such as position ids, may be one the backend lacks, so it stays on the
     CPU and splits the program in two, or one whose result size the GPU reads back to the host on every run.
     A backend may also take a linear layer only when its weights are constants, while attention layers slice
-    theirs at run time.
+    theirs at run time. An optional transform can use the folded constants before partitioning.
     """
     from executorch.exir import to_edge_transform_and_lower
     from executorch.exir.passes.constant_prop_pass import constant_prop_pass
 
     # The trace step saved the functional form, which folding needs for a value written in place from
     # constants, as `ids[mask] = ...`.
+    program = constant_prop_pass(program)
+    if transform is not None:
+        # Folded again, or a constant the transform no longer reads is still written into the program.
+        program = constant_prop_pass(transform(program))
     compiled = to_edge_transform_and_lower(
-        constant_prop_pass(program),
+        program,
         partitioner=[partitioner],
         compile_config=compile_config,
     ).to_executorch(backend_config)

@@ -38,5 +38,7 @@ class ExecuTorchXNNPACKConfig(ExecuTorchConfig):
         """Lower `program` to XNNPACK and save it as an ExecuTorch program."""
         from executorch.backends.xnnpack.partition.xnnpack_partitioner import XnnpackPartitioner
 
+        from ._unmasked_attention import decompose_unmasked_attention
+
         # Without the flag XNNPACK leaves every bfloat16 op, linear layers too, to ExecuTorch's portable kernels.
-        lower(program, XnnpackPartitioner(enable_bf16=True), path)
+        lower(program, XnnpackPartitioner(enable_bf16=True), path, transform=decompose_unmasked_attention)

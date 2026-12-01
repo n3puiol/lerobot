@@ -1152,8 +1152,9 @@ def test_a_backend_folds_what_a_program_computes_from_constants(tmp_path, monkey
     """The in-place write of the masked ids is folded too, so no indexing reaches the backend. On a GPU such
     indexing makes a tensor whose size the GPU would read back to the host on every run."""
     import executorch.exir
+    from executorch.backends.xnnpack.partition.xnnpack_partitioner import XnnpackPartitioner
 
-    from lerobot.export.backends.executorch_xnnpack import ExecuTorchXNNPACKConfig
+    from lerobot.export.backends.executorch import lower
 
     lowered = []
     to_edge = executorch.exir.to_edge_transform_and_lower
@@ -1165,7 +1166,8 @@ def test_a_backend_folds_what_a_program_computes_from_constants(tmp_path, monkey
     with torch.no_grad():
         # As the trace step saves it.
         program = torch.export.export(MaskedPositions().eval(), (torch.randn(8, 4),)).run_decompositions({})
-    ExecuTorchXNNPACKConfig().compile(program, tmp_path / "model.pte")
+    # With no transform, as most backends lower, so the fold before any transform is what this checks.
+    lower(program, XnnpackPartitioner(), tmp_path / "model.pte")
     ops = [str(node.target) for node in lowered[0].graph.nodes if node.op == "call_function"]
     assert not [op for op in ops if "nonzero" in op or "index" in op], ops
 
