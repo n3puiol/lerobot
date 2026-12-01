@@ -83,7 +83,8 @@ def lower(
     # constants, as `ids[mask] = ...`.
     program = constant_prop_pass(program)
     if transform is not None:
-        # Folded again, or a constant the transform no longer reads is still written into the program.
+        # Folded again, so what the transform computes from constants becomes one, and a constant it no longer
+        # reads is not written into the program.
         program = constant_prop_pass(transform(program))
     compiled = to_edge_transform_and_lower(
         program,
