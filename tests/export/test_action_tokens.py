@@ -40,10 +40,12 @@ from lerobot.bundle.manifest import (  # noqa: E402
     TEST_CASE,
     ActionTokens,
     Bundle,
+    ProgramFiles,
+    ProgramRun,
 )
 from lerobot.policies.pi0_fast import PI0FastPolicy  # noqa: E402
 from lerobot.utils.constants import ACTION  # noqa: E402
-from tests.export.numpy_bundle import make_token_bundle  # noqa: E402
+from tests.export.numpy_bundle import ScaleProgram, make_token_bundle  # noqa: E402
 from tests.export.tiny_pi0_fast import (  # noqa: E402
     ACTION_DIM,
     HORIZON,
@@ -134,6 +136,72 @@ def test_the_fast_tokenizer_is_written_and_read_as_utf8_in_an_ascii_locale(token
     subprocess.run(
         [sys.executable, "-m", "lerobot.scripts.lerobot_check_bundle", str(path)], env=env, check=True
     )
+
+
+@pytest.mark.parametrize(
+    "end_index, opt_in, expected_steps",
+    [(0, True, 0), (3, True, 3), (0, False, 5)],
+)
+def test_decode_steps_stop_at_the_first_written_end(
+    token_bundle, monkeypatch, end_index, opt_in, expected_steps
+):
+    path = token_bundle
+    bundle = Bundle.read(path)
+    spec = bundle.manifest.action_tokens
+    spec.start = []
+    tokens = np.load(path / "tokens.npy")
+    tokens[tokens == END] = tokens[2]
+    tokens[end_index] = END
+    np.save(path / "tokens.npy", tokens)
+    np.save(path / "step.npy", np.int64(1))
+    bundle.manifest.programs["step"] = ProgramFiles("step.npy")
+    bundle.manifest.runs[1:1] = [
+        ProgramRun(f"step_{t}", "step", [GENERATED_TOKENS], [GENERATED_TOKENS], t if opt_in else None)
+        for t in range(1, 6)
+    ]
+    bundle.write()
+    case = load_file(path / TEST_CASE)
+    expected = ActionDecoder.read(path, spec)(tokens)
+    save_file({**case, ACTION: expected}, path / TEST_CASE)
+
+    steps = []
+    execute = ScaleProgram.__call__
+
+    def count_step(program, *inputs):
+        if inputs and inputs[0].dtype == tokens.dtype:
+            steps.append(1)
+        return execute(program, *inputs)
+
+    monkeypatch.setattr(ScaleProgram, "__call__", count_step)
+    engine = BundleEngine(Bundle.read(path))
+    assert len(steps) == expected_steps
+    steps.clear()
+    np.testing.assert_array_equal(
+        engine.predict_chunk({k: v for k, v in case.items() if k != ACTION}), expected
+    )
+    assert len(steps) == expected_steps
+
+
+@pytest.mark.parametrize(
+    "outputs, prefix, at, decodes",
+    [
+        ([GENERATED_TOKENS, "new_cache"], 1, 1, True),
+        ([GENERATED_TOKENS], 0, 1, True),
+        ([GENERATED_TOKENS], 1, 0, True),
+        ([GENERATED_TOKENS], 1, 1, False),
+    ],
+    ids=["writes_what_it_does_not_read", "no_token_before_it", "before_the_tokens", "without_decoding"],
+)
+def test_engine_refuses_a_decode_step_it_could_not_skip(token_bundle, outputs, prefix, at, decodes):
+    # Tokens in the frame let a step read them before any run writes them.
+    case = load_file(token_bundle / TEST_CASE)
+    save_file({**case, GENERATED_TOKENS: np.load(token_bundle / "tokens.npy")}, token_bundle / TEST_CASE)
+    bundle = Bundle.read(token_bundle)
+    bundle.manifest.runs.insert(at, ProgramRun("step", "tokens", [GENERATED_TOKENS], outputs, prefix))
+    if not decodes:
+        bundle.manifest.action_tokens = None
+    with pytest.raises(ValueError, match="must follow a run that writes the action tokens"):
+        BundleEngine(bundle)
 
 
 def test_bundle_refuses_action_tokens_it_does_not_know(token_bundle):

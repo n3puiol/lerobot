@@ -320,12 +320,12 @@ pi0-FAST does not compute numbers for its actions. It writes each action chunk a
 
 ```
 prefill (x1)     cameras, state       -> the first token, and the model's memory of the prompt
-step (x255)      the tokens so far    -> the next token
+step (x255 max)  the tokens so far    -> the next token
 (decoding)       the tokens           -> normalized actions, in NumPy
 actions          normalized actions   -> actions in robot units
 ```
 
-A program cannot stop early, so the bundle runs every step up to `max_decoding_steps` (256 by default), and the decoding ignores the tokens after `|`, as the policy does. A chunk therefore takes as long as the longest answer. For a checkpoint whose answers are short, a smaller `--policy.max_decoding_steps` at export makes each chunk faster, and cuts longer answers as the PyTorch policy with that setting would. Turning the tokens back into numbers is not a program: the bundle does it with NumPy and the FAST tokenizer file it carries, `action_tokenizer.json`, so it does not import PyTorch either. pi0-FAST writes the robot's state into its prompt as text, so its bundle runs only the task given at export.
+A program cannot stop on its own, so each step records how many tokens are written before it (`tokens_before` in the manifest), and before the step the bundle looks for `|` in those tokens. Once it is there, the bundle skips the remaining steps and decodes the tokens before `|`, as the policy stops at the end of its answer. An answer without `|` runs every step up to `max_decoding_steps` (256 by default). A smaller `--policy.max_decoding_steps` at export cuts longer answers, as the PyTorch policy with that setting would. Turning the tokens back into numbers is not a program: the bundle does it with NumPy and the FAST tokenizer file it carries, `action_tokenizer.json`, so it does not import PyTorch either. pi0-FAST writes the robot's state into its prompt as text, so its bundle runs only the task given at export.
 
 The recipe exports greedy decoding with the KV cache, which is how pi0-FAST decodes by default (`--policy.temperature=0` and `--policy.use_kv_cache=true`), in float32. A checkpoint saved in bfloat16 needs `--policy.dtype=float32`: in bfloat16 the exported steps round differently from the policy and soon pick other tokens. Before it compiles anything, it checks that the chain generates exactly the policy's tokens for two frames, and that the NumPy decoding gives the policy's actions.
 
@@ -561,7 +561,7 @@ The policies missing from this table have not been tested on these backends, exc
 - The ACT XNNPACK and OpenVINO results, and the EVO1, TD-MPC, FineART VLA, EO-1, VLA-JEPA, WALL-X and FLUX3 results, used PyTorch 2.15 with development builds of ExecuTorch 1.6. The ACT CUDA, SmolVLA and pi0 results used development builds of PyTorch 2.16 and ExecuTorch, not the PyTorch 2.15 that [Install](#install) sets up, so they are still to be confirmed with it. The X-VLA and LingBot-VA results used PyTorch 2.15 and a release candidate of ExecuTorch 1.6.
 - LingBot-VA's XNNPACK export passes its checks, but checking the bundle did not finish within 6 hours on an x86 CPU.
 - The ACT MLX result used an Apple Silicon Mac with PyTorch 2.15 and a development build of ExecuTorch 1.6.
-- The pi0-FAST result used `lerobot/pi0fast-libero` in float32, with PyTorch 2.15 and a development build of ExecuTorch 1.6. Its bundle generated exactly the PyTorch policy's tokens on the frames tested. It always runs all 255 decoding steps, where the PyTorch policy stops at the end of its answer.
+- The pi0-FAST result used `lerobot/pi0fast-libero` in float32, with PyTorch 2.15 and a development build of ExecuTorch 1.6. Its bundle generated exactly the PyTorch policy's tokens on the frames tested.
 - pi0's CUDA result is for its chain recipe. Its XNNPACK, OpenVINO and MLX results were measured when it was exported as one program.
 - The SmolVLA results here were measured when it was exported as one program, before its chain recipe. The chain needs about half the memory of one program, as checked on a Jetson AGX Thor.
 - SmolVLA's one-program `executorch_cuda` export failed because SmolVLA computes its time embedding in float64, which the development build of ExecuTorch's CUDA backend used then could not load. With ExecuTorch 1.6.0, the chain recipe exports and runs on `executorch_cuda` in LeRobot's tests, which use a tiny SmolVLA; the full policy is still to be measured there.

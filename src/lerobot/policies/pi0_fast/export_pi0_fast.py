@@ -21,15 +21,15 @@ run. One action chunk runs as:
 ::
 
     prefill       the frame -> the first token, and the prompt's padding mask and KV cache
-    step x255     the tokens so far and the KV cache -> the next token, and the cache with its keys and values
+    step          up to 255 times, the tokens and KV cache -> the next token and its updated cache
     (decoding)    the tokens -> the normalized actions, in NumPy (`action_tokens` in the manifest)
     actions       the normalized actions -> the actions in robot units
 
 A program's tensors keep one size, so the cache has room for every token from the start, and each step attends to
-the prompt, the tokens generated before it and itself. The policy stops generating once every answer has ended; a program cannot stop,
-so the bundle always runs the `max_decoding_steps` steps, and the decoding cuts the answer at its end as the policy
-does. The prompt writes the state's bin numbers as text, which the program writes in with tensor operations (see
-[`StatePromptTokens`]), so the bundle runs only the task given at export.
+the prompt, the tokens generated before it and itself. Before each step, the bundle looks for the end marker in the
+tokens written so far, and once it is there, it skips the remaining steps and decodes those tokens, as the policy
+stops generating at the end of its answer. The prompt writes the state's bin numbers as text, which the program
+writes in with tensor operations (see [`StatePromptTokens`]), so the bundle runs only the task given at export.
 """
 
 from __future__ import annotations
@@ -291,7 +291,11 @@ class PI0FastExportRecipe(ActionChunkRecipe):
             ProgramRun("prefill", "prefill", list(self._features), PREFILL_OUTPUTS),
             *(
                 ProgramRun(
-                    f"step_{t}", "step", [GENERATED_TOKENS, f"step_{t}", *STEP_INPUTS[2:]], STEP_OUTPUTS
+                    f"step_{t}",
+                    "step",
+                    [GENERATED_TOKENS, f"step_{t}", *STEP_INPUTS[2:]],
+                    STEP_OUTPUTS,
+                    tokens_before=t,
                 )
                 for t in steps
             ),
@@ -383,6 +387,9 @@ class PI0FastExportRecipe(ActionChunkRecipe):
         with torch.no_grad():
             tokens, pad_mask, prefix_cache, generated = prefill(*self._inputs(frame, None))
             for t in range(1, self._max_decoding_steps):
+                # The bundle stops once the answer ends, as the policy does.
+                if decoder.ends_within(tokens.cpu().numpy(), t):
+                    break
                 index = torch.tensor([t], device=self._device)
                 tokens, generated = step(tokens, index, pad_mask, prefix_cache, generated)
             decoded = decoder(tokens.cpu().numpy())

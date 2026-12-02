@@ -91,6 +91,10 @@ class ActionDecoder:
         """The decoder of the bundle in `folder`."""
         return cls(json.loads((folder / ACTION_TOKENIZER).read_text(encoding="utf-8")), spec)
 
+    def ends_within(self, token_ids: np.ndarray, length: int) -> bool:
+        """Whether the first `length` tokens of an action-token buffer contain the end marker."""
+        return self._spec.end in np.asarray(token_ids).reshape(-1)[:length]
+
     def __call__(self, token_ids: np.ndarray) -> np.ndarray:
         """The normalized actions of the generated `token_ids`, float32 `[horizon, action_dim]`."""
         spec = self._spec

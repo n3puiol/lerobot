@@ -278,10 +278,20 @@ class BundleEngine:
         runs = self._chunk_runs[chunk]
         # The program that wrote the generated tokens, which turns them into a host array.
         token_writer: Program | None = None
+        tokens_ended = False
         for (run, program), placed in zip(runs, self._placed[chunk], strict=True):
             if NOISE in values and NOISE in run.outputs:
                 # The test case's recorded noise stands in for the draw.
                 continue
+            if run.tokens_before is not None:
+                if tokens_ended:
+                    continue
+                tokens = cast(Program, token_writer).to_numpy(values[GENERATED_TOKENS])
+                tokens_ended = cast(ActionDecoder, self._action_decoder).ends_within(
+                    tokens, run.tokens_before
+                )
+                if tokens_ended:
+                    continue
             if (
                 self._action_decoder is not None
                 and DECODED_ACTIONS in run.inputs
@@ -623,6 +633,14 @@ def _check_dataflow(manifest: BundleManifest, frame: list[str], constants: list[
                 raise ValueError(
                     f"The bundle's run {run.name!r} writes {retasked}, which the bundle makes from the task "
                     "itself. Export the policy again."
+                )
+            if run.tokens_before is not None and not (
+                run.tokens_before > 0 and decodes and tokens_written and set(run.outputs) <= set(run.inputs)
+            ):
+                raise ValueError(
+                    f"The bundle's decode step {run.name!r} must follow a run that writes the action tokens the "
+                    "bundle decodes, have 1 or more of them written before it, and write only values it reads. "
+                    "Export the policy again."
                 )
             if decodes and DECODED_ACTIONS in run.inputs:
                 if not tokens_written:
