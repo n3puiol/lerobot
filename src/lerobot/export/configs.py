@@ -200,14 +200,15 @@ class ExportConfig:
     # Seeds the random test case.
     seed: int = 1000
     # Compute in fewer bits, with a mode the backend offers, such as `fp8` with `executorch_tensorrt`, or one the
-    # policy's export recipe applies itself.
+    # policy's export recipe applies itself, such as Praxis-1's `nvfp4`.
     # The bundle is still checked against the unquantized policy, so `tolerance` must then be given.
     quantize: str | None = None
     # Pass each program its weights as inputs, which the bundle uploads once where its programs read them, rather
     # than build them into the program. The compiler then builds a program without a copy of its weights, which
     # lowers the memory the export needs. Not with a `quantize` mode of the backend, which keeps the weights in
     # modules of its own. A recipe can choose a program's weight inputs itself, whatever this option says, such as
-    # weights several programs share.
+    # weights several programs share. With TensorRT, Praxis-1's recipe chooses for its encode and sample programs, so
+    # this option does not change them.
     weights_as_inputs: bool = False
     # INFO logs each step of the export and how long it took; DEBUG adds the logs of torch.export, ExecuTorch and
     # the backend's compiler.

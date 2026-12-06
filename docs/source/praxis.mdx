@@ -661,10 +661,12 @@ ported.
 
 ## Export
 
-`lerobot-export` compiles a checkpoint into a bundle that `lerobot-rollout --bundle.path` runs without
-PyTorch, with Torch-TensorRT's ExecuTorch backend. [Compiled Policies](./export) describes its install,
-how Praxis-1's bundle works and the GPUs it ran on. The DROID checkpoint is the one compiled so far; the
-bimanual YAM one has run only as a tiny model in tests.
+`lerobot-export` compiles a checkpoint into a bundle that `lerobot-rollout --bundle.path` runs, with
+Torch-TensorRT's ExecuTorch backend. With ExecuTorch 1.6 the bundle imports PyTorch to copy its bfloat16
+or float8 expert banks to the GPU; a newer ExecuTorch, such as a nightly, copies them without PyTorch.
+[Compiled Policies](./export) describes its install, how Praxis-1's bundle works, `--quantize=fp8` and
+`--quantize=nvfp4`, and the GPUs it ran on. The DROID checkpoint is the one compiled so far; the bimanual
+YAM one has run only as a tiny model in tests.
 
 ```bash
 lerobot-export --policy.path=runwayml/praxis-1-droid-lerobot --backend.type=executorch_tensorrt \
