@@ -54,6 +54,7 @@ from .bundle import write_bundle
 from .configs import ExportBackendConfig, ExportConfig
 from .recipe import (
     PROGRAM_FLOOR_FACTOR,
+    ExportRecipe,
     Part,
     ProgramCheck,
     reduced_bfloat16_reductions,
@@ -154,7 +155,7 @@ def _trace(cfg: ExportConfig, request: dict[str, Any]) -> dict[str, Any]:
         logger.info("Tracing %s", part.name)
         # Non-strict, the default of PyTorch 2.15, on every PyTorch: PyTorch 2.7 traces strictly by
         # default, and its Dynamo cannot run some policies' Python, such as ACT's.
-        with torch.no_grad(), _quantized(cfg, part):
+        with torch.no_grad(), _quantized(cfg, part, recipe):
             program = torch.export.export(part.module, part.example_inputs, strict=False)
             # No op is decomposed: this inlines the higher-order ops a save cannot write, such as the
             # flat_apply that Transformers' vmap attention masks trace to.
@@ -226,15 +227,16 @@ def _trace(cfg: ExportConfig, request: dict[str, Any]) -> dict[str, Any]:
         "checks": checks,
         "compile_options": compile_options,
         "operator_modules": operator_modules,
-        "quantize": cfg.quantize,
+        # A recipe that quantized its own modules traced no operators of the backend's quantization.
+        "quantize": None if cfg.quantize in recipe.quantizations else cfg.quantize,
         "backend": {"type": cfg.backend.type, **draccus.encode(cfg.backend)},
         "log_level": cfg.log_level,
     }
 
 
-def _quantized(cfg: ExportConfig, part: Part) -> contextlib.AbstractContextManager:
-    """Quantize `part` as `--quantize` asks, and return the context to trace it in."""
-    if cfg.quantize is None:
+def _quantized(cfg: ExportConfig, part: Part, recipe: ExportRecipe) -> contextlib.AbstractContextManager:
+    """Quantize `part` as `--quantize` asks, unless the recipe did, and return the context to trace it in."""
+    if cfg.quantize is None or cfg.quantize in recipe.quantizations:
         return contextlib.nullcontext()
     if part.check is not None:
         raise ValueError(

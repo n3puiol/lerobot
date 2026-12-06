@@ -37,7 +37,7 @@ from safetensors.numpy import load_file, save_file
 
 from lerobot.bundle.engine import BundleEngine
 from lerobot.bundle.manifest import NOISE, POLICY_CONFIG, TEST_CASE, Bundle, ProgramRun
-from lerobot.configs import parser
+from lerobot.configs import PreTrainedConfig, parser
 from lerobot.export import worker
 from lerobot.export.configs import ExportBackendConfig, ExportConfig
 from lerobot.export.recipe import (
@@ -50,6 +50,7 @@ from lerobot.export.recipe import (
 from lerobot.inference.sync import SyncInferenceEngine
 from lerobot.policies import make_pre_post_processors
 from lerobot.policies.act.modeling_act import ACTPolicy
+from lerobot.policies.factory import get_export_recipe_class
 from lerobot.scripts import lerobot_export
 from lerobot.scripts.lerobot_export import export
 from lerobot.utils.constants import ACTION, OBS_IMAGE, OBS_STATE
@@ -250,8 +251,29 @@ def test_export_refuses_a_command_line_before_it_traces(
 
 def test_export_refuses_a_quantization_its_backend_does_not_offer(checkpoint, tmp_path, capfd):
     with pytest.raises(RuntimeError, match="trace step failed"):
-        run_export(f"--policy.path={checkpoint}", f"--output_dir={tmp_path / 'b'}", "--quantize=fp8")
+        run_export(
+            f"--policy.path={checkpoint}", f"--output_dir={tmp_path / 'b'}", "--quantize=fp8", "--tolerance=1"
+        )
     assert "The torch_test backend cannot --quantize=fp8. It offers: none." in capfd.readouterr().err
+
+
+def test_export_takes_a_quantization_that_the_recipe_applies_itself(checkpoint, tmp_path, monkeypatch):
+    """A recipe can quantize its own modules in a mode its backend does not offer, on kernels of its own."""
+
+    @parser.wrap()
+    def parse(cfg: ExportConfig) -> ExportConfig:
+        return cfg
+
+    argv = ["lerobot-export", "--backend.type=torch_test", f"--policy.path={checkpoint}"]
+    monkeypatch.setattr(
+        sys, "argv", [*argv, f"--output_dir={tmp_path / 'b'}", "--quantize=int4", "--tolerance=1"]
+    )
+    with pytest.raises(Exception) as refusal:
+        parse()
+    assert "cannot --quantize=int4. It offers: none." in str(refusal.value.__cause__ or refusal.value)
+    recipe = get_export_recipe_class(PreTrainedConfig.from_pretrained(checkpoint))
+    monkeypatch.setattr(recipe, "quantizations", ("int4",))
+    assert parse().quantize == "int4"
 
 
 def test_export_refuses_a_quantization_without_a_tolerance(tmp_path, monkeypatch):
@@ -351,7 +373,39 @@ def test_a_part_checked_on_its_own_is_refused_quantization():
     check = ProgramCheck((x,), (linear(x),), [(0.0, 0.0)])
     cfg = SimpleNamespace(quantize="fp8", policy=SimpleNamespace(type="tiny"), backend=None)
     with pytest.raises(ValueError, match="checks its model program to within what rounding moves it"):
-        worker._quantized(cfg, Part("model", linear, (x,), ["x"], ["y"], check))
+        worker._quantized(
+            cfg, Part("model", linear, (x,), ["x"], ["y"], check), SimpleNamespace(quantizations=())
+        )
+
+
+def test_a_recipe_that_quantizes_its_own_parts_compares_them_within_the_tolerance():
+    """Its parts are quantized when it compares them with the policy, so `--tolerance` bounds that comparison. A
+    backend quantizes after the recipe's comparison, which then keeps the recipe's own tolerance."""
+    from types import SimpleNamespace
+
+    cfg = SimpleNamespace(quantize="fp8", tolerance=2.0, backend=SimpleNamespace(tf32=True))
+    recipe = SimpleNamespace(quantizations=("fp8",), tf32=True, bfloat16_tolerance=BFLOAT16_TOLERANCE)
+    ExportRecipe._set_tolerances(recipe, cfg, 1e-5)
+    assert (recipe.tolerance, recipe.bundle_tolerance) == (2.0, 2.0)
+    recipe.quantizations = ()
+    ExportRecipe._set_tolerances(recipe, cfg, 1e-5)
+    assert (recipe.tolerance, recipe.bundle_tolerance) == (1e-5, 2.0)
+
+
+def test_a_recipe_that_quantizes_its_own_parts_gets_no_backend_quantization():
+    """Its parts were quantized before they were checked, so a checked part is not refused, and the backend,
+    here None, is not asked to quantize them again."""
+    from types import SimpleNamespace
+
+    from lerobot.export.recipe import Part, ProgramCheck
+
+    linear = torch.nn.Linear(2, 2)
+    x = torch.zeros(1, 2)
+    check = ProgramCheck((x,), (linear(x),), [(0.0, 0.0)])
+    cfg = SimpleNamespace(quantize="fp8", policy=SimpleNamespace(type="tiny"), backend=None)
+    part = Part("model", linear, (x,), ["x"], ["y"], check)
+    with worker._quantized(cfg, part, SimpleNamespace(quantizations=("fp8",))):
+        pass
 
 
 SKIP_MARKS = """
