@@ -34,7 +34,12 @@ from lerobot.policies.praxis.configuration_praxis import (
 )
 from lerobot.policies.praxis.praxis_core import bimanual, single_arm
 from lerobot.policies.praxis.praxis_core.checkpoint import validate_config
-from lerobot.policies.praxis.processor_praxis import droid7_to_pose8, pose12_grip_to_droid7
+from lerobot.policies.praxis.processor_praxis import (
+    PraxisTileViewsProcessorStep,
+    droid7_to_pose8,
+    pose12_grip_to_droid7,
+    tile_frames_bimanual,
+)
 from lerobot.utils.constants import ACTION, OBS_STATE
 
 from .test_praxis import _ReferencePipeline
@@ -122,6 +127,25 @@ def test_tile_step_follows_the_yam_fit_rule() -> None:
         [droid7_to_pose8(obs[OBS_STATE][0].numpy()[:7]), droid7_to_pose8(obs[OBS_STATE][0].numpy()[7:])]
     )
     np.testing.assert_array_equal(state, want)
+
+
+def test_tile_step_without_antialias_tiles_each_view_alone() -> None:
+    """A bimanual checkpoint trained without antialias tiles each view with the single-arm rule, as the
+    praxis session does, in the preprocessor and in the exported tiling."""
+    tile = (256, 320)
+    rng = np.random.default_rng(0)
+    views = {view: rng.integers(0, 256, (5, 260, 416, 3), dtype=np.uint8) for view in bimanual.VIEWS}
+    canvas = bimanual.canvas_clip(views, *tile, 0.03, "cpu", antialias=False)  # (1, 3, 5, h, 3w)
+    frames = [torch.from_numpy(views[view]).permute(0, 3, 1, 2) for view in bimanual.VIEWS]
+    step = PraxisTileViewsProcessorStep(
+        list(BIMANUAL_CAMERA_KEYS), *tile, aspect_tol=0.03, antialias=False, fit_rule="bimanual"
+    )
+    tiles = step.observation(dict(zip(BIMANUAL_CAMERA_KEYS, frames, strict=True)))
+    exported = tile_frames_bimanual(frames, *tile, 0.03, antialias=False)
+    for v, key in enumerate(BIMANUAL_CAMERA_KEYS):
+        want = canvas[0, :, :, :, v * tile[1] : (v + 1) * tile[1]].permute(1, 0, 2, 3)
+        assert torch.equal((tiles[key] * 255).round(), want), key
+        assert torch.equal(exported[v].float(), want), key
 
 
 def test_select_action_matches_the_praxis_bimanual_session_bitwise() -> None:

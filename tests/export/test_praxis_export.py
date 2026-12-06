@@ -43,7 +43,11 @@ from tests.export import (
 from tests.export.plugins import use_plugins
 from tests.export.recipe_config import export_config
 from tests.export.torch_backend import TorchTestBackend
-from tests.policies.praxis.tiny_model import tiny_lerobot_config, tiny_so101_lerobot_config
+from tests.policies.praxis.tiny_model import (
+    tiny_bimanual_praxis_config,
+    tiny_lerobot_config,
+    tiny_so101_lerobot_config,
+)
 
 
 @pytest.fixture
@@ -218,10 +222,21 @@ def test_the_compile_options_of_sample_reach_only_its_program(tmp_path, monkeypa
     }
 
 
-@pytest.mark.parametrize("bimanual", [False, True], ids=["single_arm", "bimanual"])
-def test_bundle_plays_the_policys_first_chunks(tmp_path, monkeypatch, bimanual):
+def _without_antialias() -> dict:
+    """A bimanual checkpoint trained without antialias, with views that the antialiased fit rule cannot tile."""
+    model_config = tiny_bimanual_praxis_config()
+    model_config["video"]["antialias"] = False
+    return {"model_config": model_config, "image_shape": (3, 40, 96)}
+
+
+@pytest.mark.parametrize(
+    ("bimanual", "overrides"),
+    [(False, {}), (True, {}), (True, _without_antialias())],
+    ids=["single_arm", "bimanual", "bimanual_without_antialias"],
+)
+def test_bundle_plays_the_policys_first_chunks(tmp_path, monkeypatch, bimanual, overrides):
     """The export replays the bundle's test case, three chunks from a reset."""
-    tiny_praxis.save_checkpoint(tmp_path / "checkpoint", bimanual=bimanual)
+    tiny_praxis.save_checkpoint(tmp_path / "checkpoint", bimanual=bimanual, **overrides)
     use_plugins(monkeypatch, "torch_backend", "tiny_praxis")
     export(
         [
