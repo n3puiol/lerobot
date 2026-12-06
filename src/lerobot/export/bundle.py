@@ -93,7 +93,8 @@ def write_bundle(
     if constants:
         write_safetensors(folder / CONSTANTS, constants)
     if task_tokens is not None:
-        shutil.copyfile(task_tokens.tokenizer, folder / TOKENIZER)
+        if task_tokens.tokenizer is not None:
+            shutil.copyfile(task_tokens.tokenizer, folder / TOKENIZER)
         # Written from the table without a serialized copy in memory, which for a large vocabulary is a GiB
         # or more, then given the test case's permissions.
         embeddings = folder / EMBEDDINGS

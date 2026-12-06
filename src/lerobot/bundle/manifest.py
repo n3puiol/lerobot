@@ -119,7 +119,9 @@ class TaskTokens:
 
     The bundle holds the tokenizer file `tokenizer.json`, in the format of the `tokenizers` library, the embedding
     table `token_embeddings.safetensors`, one tensor in float32 or bfloat16, and `known_tasks.json`, which maps each
-    task known at export to its token ids, so those tasks never load the tokenizer.
+    task known at export to its token ids, so those tasks never load the tokenizer. A bundle without the tokenizer
+    file runs only its known tasks: for a policy whose task rows no tokenizer makes, such as Praxis-1's encoded
+    prompts, the table holds every known task's rows and the ids pick them.
 
     Args:
         prompt_ops (`list[list[str]]`):

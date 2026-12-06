@@ -276,6 +276,32 @@ def test_a_tokenizer_that_splits_any_known_task_differently_is_refused(tmp_path,
         tokens.ids("pick it")
 
 
+def test_a_bundle_without_a_tokenizer_runs_only_its_known_tasks(tmp_path):
+    table = torch.randn(len(WORDS), 2).to(torch.bfloat16)
+    spec = write_task_files(tmp_path, table, {})
+    tokens = TaskTokenData(OPS, None, table, {"pick the cube": PICK, "pick it": PICK_IT}, 6)
+    folder = write_task_bundle(tmp_path, tokens, spec)
+    assert not (folder / TOKENIZER).exists()
+    encoder = TaskEncoder(folder, spec)
+    assert encoder.ids("pick the cube") == PICK and encoder.ids(" pick_it") == PICK_IT
+    with pytest.raises(ValueError, match="runs only the tasks known at export, not 'place the box'"):
+        encoder.ids("place the box")
+
+
+def test_engine_refuses_a_task_a_bundle_without_a_tokenizer_does_not_know(tmp_path):
+    path, table = task_bundle(tmp_path)
+    (path / TOKENIZER).unlink()
+    state = np.array([1.0, 2.0], np.float32)
+    with pytest.raises(ValueError, match="runs only the tasks known at export"):
+        BundleEngine(Bundle.read(path), task="pick it")
+    engine = BundleEngine(Bundle.read(path), task="place the box")
+    with pytest.raises(ValueError, match="runs only the tasks known at export"):
+        engine.set_task("pick it")
+    assert engine.task == "place the box"
+    engine.set_task("pick the cube")
+    np.testing.assert_allclose(engine.get_action({OBS_STATE: state}), expected(state, table, PICK), rtol=1e-5)
+
+
 def test_task_tokens_without_a_known_task_or_with_a_table_of_another_dtype_are_refused(tmp_path):
     spec = write_task_files(tmp_path, torch.randn(len(WORDS), 4), {})
     with pytest.raises(ValueError, match="list no known task"):

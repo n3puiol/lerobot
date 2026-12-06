@@ -149,9 +149,15 @@ class TaskEncoder:
     def ids(self, task: str) -> list[int]:
         """The token ids of the prompt for `task`, tokenized in a child process the first time it is seen.
 
-        Refuses a task longer than the programs take, and ids the embedding table does not hold.
+        Refuses a task the bundle does not know when it holds no tokenizer, a task longer than the programs take,
+        and ids the embedding table does not hold.
         """
         prompt = clean(self._prompt_ops, task)
+        if prompt not in self._ids and not self._tokenizer_file.exists():
+            raise ValueError(
+                f"This exported policy holds no tokenizer, so it runs only the tasks known at export, not "
+                f"{task!r}. Export it again with this task in --known_tasks. It knows: {list(self._known)}"
+            )
         if prompt not in self._ids:
             *checked, ids = tokenize(self._tokenizer_file, [*self._known, prompt], self._folder)
             if checked != list(self._known.values()):

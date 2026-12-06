@@ -557,8 +557,9 @@ class TaskTokenData:
     Args:
         prompt_ops (`list[list[str]]`):
             The ops that make the prompt text from the task, as `TaskTokens.prompt_ops` describes.
-        tokenizer (`Path`):
-            The policy's tokenizer file, in the format of the `tokenizers` library, copied as it is.
+        tokenizer (`Path`, *optional*):
+            The policy's tokenizer file, in the format of the `tokenizers` library, copied as it is. `None` for a
+            bundle that runs only `known_tasks`, which then refuses any other task.
         embeddings (`Tensor`):
             The token embedding table, `[vocabulary, width]`, in float32 or bfloat16.
         known_tasks (`dict[str, list[int]]`):
@@ -570,7 +571,7 @@ class TaskTokenData:
     """
 
     prompt_ops: list[list[str]]
-    tokenizer: Path
+    tokenizer: Path | None
     embeddings: Tensor
     known_tasks: dict[str, list[int]]
     max_tokens: int
