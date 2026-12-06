@@ -185,6 +185,20 @@ def test_the_task_budget_defaults_to_the_longest_known_task_with_room_to_spare(r
     assert task_tokens.max_tokens == len(task_tokens.known_tasks[TASK]) + export_pi05.TASK_TOKEN_MARGIN
 
 
+def test_the_bundle_also_runs_the_known_tasks(recipe_config):
+    recipe_config.known_tasks = [OTHER_TASK]
+    known_tasks = export_pi05.PI05ExportRecipe(recipe_config).plan().task_tokens.known_tasks
+    assert list(known_tasks) == [TASK, OTHER_TASK]
+
+
+def test_recipe_refuses_a_known_task_longer_than_the_task_budget(recipe_config):
+    """A dataset task that does not fit is left out, but one named in --known_tasks is refused."""
+    recipe_config.known_tasks = [" ".join([TASK] * 4)]
+    recipe_config.max_task_tokens = 12
+    with pytest.raises(ValueError, match="are longer than the 12 tokens of --max_task_tokens"):
+        export_pi05.PI05ExportRecipe(recipe_config)
+
+
 def test_recipe_refusal_names_the_prompts_limit_when_max_task_tokens_is_not_given(recipe_config):
     recipe_config.task = " ".join(["pick"] * 60)
     with pytest.raises(ValueError, match="more than the [0-9]+ the policy's prompt leaves"):

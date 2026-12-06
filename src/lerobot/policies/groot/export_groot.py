@@ -613,7 +613,7 @@ class GrootExportRecipe(ChainRecipe):
         # A dataset without episodes has no tasks.
         tasks = None if self._metadata is None else self._metadata.tasks
         dataset_tasks = [] if tasks is None else [str(task) for task in tasks.index]
-        known_tasks = list(dict.fromkeys([self.task, *dataset_tasks]))
+        known_tasks = list(dict.fromkeys([self.task, *dataset_tasks, *self.cfg.known_tasks]))
         checked = list(dict.fromkeys([*known_tasks, *EDGE_CASE_TASKS]))
         texts = [clean(self._prompt_ops, task) for task in checked]
         token_ids = dict(zip(checked, tokenize(tokenizer_file, texts), strict=True))
@@ -631,6 +631,12 @@ class GrootExportRecipe(ChainRecipe):
         if len(token_ids[self.task]) > max_tokens:
             raise ValueError(
                 f"The task is {len(token_ids[self.task])} tokens long; raise --max_task_tokens to at least that."
+            )
+        # A dataset task that does not fit is left out, but one the exporter named is refused.
+        if named := [task for task in self.cfg.known_tasks if len(token_ids[task]) > max_tokens]:
+            raise ValueError(
+                f"The known tasks {named} are longer than {max_tokens} tokens; raise --max_task_tokens to at least "
+                f"{max(len(token_ids[task]) for task in named)}."
             )
         known = {}
         for task in known_tasks:

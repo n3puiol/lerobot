@@ -436,6 +436,21 @@ def test_export_keeps_the_dataset_tasks_that_fit_the_token_budget(checkpoint, tm
     assert list(GrootExportRecipe(cfg)._prompt["known_tasks"]) == [TASK]
 
 
+def test_the_bundle_also_runs_the_known_tasks(checkpoint, tmp_path):
+    cfg = _export_config(GrootConfig.from_pretrained(checkpoint), tmp_path, known_tasks=["open the drawer"])
+    assert list(GrootExportRecipe(cfg)._prompt["known_tasks"]) == [TASK, "open the drawer"]
+
+
+def test_export_refuses_a_known_task_longer_than_the_token_budget(checkpoint, tmp_path):
+    """A dataset task that does not fit is left out, but one named in --known_tasks is refused."""
+    long_task = "pick up the red cube then stop " * 3
+    cfg = _export_config(
+        GrootConfig.from_pretrained(checkpoint), tmp_path, known_tasks=[long_task], max_task_tokens=12
+    )
+    with pytest.raises(ValueError, match="are longer than 12 tokens; raise --max_task_tokens"):
+        GrootExportRecipe(cfg)
+
+
 @pytest.mark.dataset
 def test_export_refuses_a_camera_the_dataset_marks_as_a_depth_map(checkpoint, tmp_path):
     from lerobot.configs.default import DatasetConfig

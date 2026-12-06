@@ -654,7 +654,7 @@ class PI05ExportRecipe(PaliGemmaChainRecipe):
         # A dataset without episodes has no tasks.
         tasks = None if self._metadata is None else self._metadata.tasks
         dataset_tasks = [] if tasks is None else [str(t) for t in tasks.index]
-        known_tasks = list(dict.fromkeys([self.task, *dataset_tasks]))
+        known_tasks = list(dict.fromkeys([self.task, *dataset_tasks, *cfg.known_tasks]))
         # The policy's processor makes a prompt for an empty dataset task too, so only the exported one counts.
         if not clean(TASK_PROMPT_OPS[:-1], self.task).strip():
             raise ValueError(
@@ -686,15 +686,18 @@ class PI05ExportRecipe(PaliGemmaChainRecipe):
         if not 0 < self._max_tokens <= window:
             raise ValueError(f"The task prompt must fit in the policy's prompt: at most {window} tokens.")
         self._task_ids = self._known_tasks[self.task]
+        limit = "of --max_task_tokens" if cfg.max_task_tokens is not None else "the policy's prompt leaves"
         if len(self._task_ids) > self._max_tokens:
-            limit = (
-                "of --max_task_tokens" if cfg.max_task_tokens is not None else "the policy's prompt leaves"
-            )
             raise ValueError(
                 f"The task {self.task!r} is {len(self._task_ids)} tokens long, more than the "
                 f"{self._max_tokens} {limit}."
             )
         too_long = [task for task, task_ids in self._known_tasks.items() if len(task_ids) > self._max_tokens]
+        # A dataset task that does not fit is left out, but one the exporter named is refused.
+        if named := [task for task in too_long if task in cfg.known_tasks]:
+            raise ValueError(
+                f"The known tasks {named} are longer than the {self._max_tokens} tokens {limit}."
+            )
         if too_long:
             logger.warning(
                 "Left out these known tasks, which are longer than %d tokens and which the bundle refuses: %s",

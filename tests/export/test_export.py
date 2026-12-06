@@ -580,6 +580,24 @@ def test_export_refuses_a_task_token_budget_for_a_policy_that_takes_no_task(chec
     assert "--max_task_tokens applies only to a policy whose bundle takes any task" in capfd.readouterr().err
 
 
+def test_export_refuses_known_tasks_for_a_policy_whose_bundle_takes_no_task(checkpoint, tmp_path, capfd):
+    with pytest.raises(RuntimeError, match="trace step failed"):
+        run_export(
+            f"--policy.path={checkpoint}", f"--output_dir={tmp_path / 'b'}", '--known_tasks=["open it"]'
+        )
+    assert "--known_tasks applies only to a policy whose bundle takes the task" in capfd.readouterr().err
+
+
+def test_export_takes_the_exported_task_with_other_spacing_as_a_known_task(checkpoint, tmp_path):
+    """The policies strip a task, so it names no other task for a bundle that takes none to refuse."""
+    run_export(
+        f"--policy.path={checkpoint}",
+        f"--output_dir={tmp_path / 'b'}",
+        "--task=open it",
+        '--known_tasks=["open it "]',
+    )
+
+
 @pytest.mark.parametrize(
     ("args", "min_torch", "error"),
     [

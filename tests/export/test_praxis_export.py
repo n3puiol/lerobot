@@ -24,8 +24,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from safetensors.numpy import load_file
 
-from lerobot.bundle.manifest import NOISE, Bundle
+from lerobot.bundle.engine import BundleEngine
+from lerobot.bundle.manifest import NOISE, TASK_EMBEDDINGS, TASK_LENGTH, TEST_CASE, TOKENIZER, Bundle
 from lerobot.export import recipe as export_recipe, worker
 from lerobot.export.backends.executorch_cuda import ExecuTorchCUDAConfig
 from lerobot.export.backends.executorch_tensorrt import ExecuTorchTensorRTConfig
@@ -44,6 +46,7 @@ from tests.export.plugins import use_plugins
 from tests.export.recipe_config import export_config
 from tests.export.torch_backend import TorchTestBackend
 from tests.policies.praxis.tiny_model import (
+    TEXT_DIM,
     tiny_bimanual_praxis_config,
     tiny_lerobot_config,
     tiny_so101_lerobot_config,
@@ -120,7 +123,7 @@ def test_export_asks_for_torch_tensorrt_before_any_weight_loads(monkeypatch, bac
         raise LoadedPolicyError
 
     monkeypatch.setattr(export_recipe, "load_policy", load_policy)
-    cfg = SimpleNamespace(policy=tiny_lerobot_config(), backend=backend, quantize=None)
+    cfg = SimpleNamespace(policy=tiny_lerobot_config(), backend=backend, quantize=None, max_task_tokens=None)
     error, match = refusal or (LoadedPolicyError, None)
     with pytest.raises(error, match=match):
         PraxisExportRecipe.load(cfg)
@@ -149,7 +152,10 @@ def test_export_says_when_its_torch_tensorrt_splits_the_mixture_of_experts_layer
 
     monkeypatch.setattr(export_recipe, "load_policy", load_policy)
     cfg = SimpleNamespace(
-        policy=tiny_lerobot_config(dtype=None), backend=ExecuTorchTensorRTConfig(), quantize=quantize
+        policy=tiny_lerobot_config(dtype=None),
+        backend=ExecuTorchTensorRTConfig(),
+        quantize=quantize,
+        max_task_tokens=None,
     )
     with caplog.at_level("WARNING", logger=export_praxis.__name__), pytest.raises(LoadedPolicyError):
         PraxisExportRecipe.load(cfg)
@@ -168,7 +174,9 @@ def test_export_says_when_its_torch_tensorrt_cannot_make_the_top_k_sum_plugin(mo
         raise LoadedPolicyError
 
     monkeypatch.setattr(export_recipe, "load_policy", load_policy)
-    cfg = SimpleNamespace(policy=tiny_lerobot_config(), backend=ExecuTorchTensorRTConfig(), quantize=None)
+    cfg = SimpleNamespace(
+        policy=tiny_lerobot_config(), backend=ExecuTorchTensorRTConfig(), quantize=None, max_task_tokens=None
+    )
     with caplog.at_level(logging.WARNING, logger=export_praxis.__name__), pytest.raises(LoadedPolicyError):
         PraxisExportRecipe.load(cfg)
     warned = "2.15.0 has no torch_tensorrt.kernels.triton_op (pytorch/TensorRT#4435" in caplog.text
@@ -266,7 +274,7 @@ def test_bundle_plays_the_policys_first_chunks(tmp_path, monkeypatch, bimanual, 
     assert manifest.task == tiny_praxis.TASK
 
 
-def make_recipe(path, monkeypatch, **overrides) -> PraxisExportRecipe:
+def make_recipe(path, monkeypatch, known_tasks=(), **overrides) -> PraxisExportRecipe:
     """The recipe for the tiny checkpoint saved into `path`, with `overrides` of its config."""
     from lerobot.configs import PreTrainedConfig
     from lerobot.policies.factory import make_pre_post_processors
@@ -277,8 +285,127 @@ def make_recipe(path, monkeypatch, **overrides) -> PraxisExportRecipe:
     config = PreTrainedConfig.from_pretrained(path)
     policy = PraxisPolicy.from_pretrained(path, config=config).eval()
     preprocessor, postprocessor = make_pre_post_processors(config, pretrained_path=str(path))
-    cfg = export_config(tiny_praxis.TASK, quantize=None, weights_as_inputs=False)
+    cfg = export_config(
+        tiny_praxis.TASK, quantize=None, weights_as_inputs=False, known_tasks=list(known_tasks)
+    )
     return PraxisExportRecipe(policy, preprocessor, postprocessor, cfg)
+
+
+# 3 words, where the exported task has 5: the fake text encoder gives it 2 rows, and the exported task 4.
+OTHER_TASK = "open the drawer"
+
+
+def test_known_tasks_of_other_lengths_each_play_the_policy_actions(tmp_path, monkeypatch, caplog):
+    """With other known tasks the sample programs take the task's rows, padded to the longest task, and its
+    length. `parts` plays the policy's actions for the exported task and for the known task with the most
+    padding."""
+    # 4 words, so 3 rows. Listed first and longer than OTHER_TASK, so only the pick of the most padding checks
+    # OTHER_TASK.
+    longer = "open the top drawer"
+    recipe = make_recipe(
+        tmp_path / "checkpoint", monkeypatch, known_tasks=[longer, OTHER_TASK, tiny_praxis.TASK]
+    )
+    with caplog.at_level(logging.INFO):
+        parts = {part.name: part for part in recipe.parts()}
+    checked = [
+        record.args[1] for record in caplog.records if record.msg.startswith("Parts against the policy")
+    ]
+    assert checked == [tiny_praxis.TASK, tiny_praxis.TASK, OTHER_TASK]
+    tokens = recipe.plan().task_tokens
+    assert tokens is not None and tokens.tokenizer is None and tokens.prompt_ops == [["strip"]]
+    assert tokens.known_tasks == {tiny_praxis.TASK: [0, 1, 2, 3], longer: [4, 5, 6], OTHER_TASK: [7, 8]}
+    assert tokens.max_tokens == 4 and tokens.embeddings.shape == (9, TEXT_DIM)
+    for name in ("sample_first", "sample"):
+        assert parts[name].inputs[4:6] == [TASK_EMBEDDINGS, TASK_LENGTH]
+        assert parts[name].module.text is None and parts[name].module.masked
+    # The exported task's rows come from the policy's session; the other task's are `_encoded_task`'s own.
+    first_tick = {name: frames[0] for name, frames in recipe._case.frame.items()}
+    exported = tokens.embeddings[tokens.known_tasks[tiny_praxis.TASK]]
+    torch.testing.assert_close(exported, recipe._encoded_task(first_tick, tiny_praxis.TASK)[0])
+
+
+def test_known_tasks_with_other_spacing_are_one_task(tmp_path, monkeypatch):
+    """The policy strips a task before it encodes it, so the table holds the rows of each task once."""
+    known_tasks = [f"{tiny_praxis.TASK} ", OTHER_TASK, f" {OTHER_TASK}"]
+    recipe = make_recipe(tmp_path / "checkpoint", monkeypatch, known_tasks=known_tasks)
+    tokens = recipe.plan().task_tokens
+    assert tokens is not None and tokens.known_tasks == {tiny_praxis.TASK: [0, 1, 2, 3], OTHER_TASK: [4, 5]}
+
+
+def test_known_tasks_take_no_task_token_budget(monkeypatch):
+    """The bundle runs only the tasks known at export, each padded to the longest, so a budget adds only padding.
+    The recipe refuses one before any weight loads."""
+    _refuse_loading(monkeypatch)
+    cfg = SimpleNamespace(
+        policy=tiny_lerobot_config(), backend=ExecuTorchCUDAConfig(), quantize=None, max_task_tokens=8
+    )
+    with pytest.raises(
+        ValueError, match="--max_task_tokens applies only to a policy whose bundle takes any task"
+    ):
+        PraxisExportRecipe.load(cfg)
+
+
+def test_a_float16_policy_keeps_its_known_tasks_in_float32(tmp_path, monkeypatch):
+    """A bundle reads its table of task rows in float32 or bfloat16, so a float16 policy's table is float32, which
+    holds the rows exactly."""
+    recipe = make_recipe(tmp_path / "checkpoint", monkeypatch, known_tasks=[OTHER_TASK], dtype=torch.float16)
+    tokens = recipe.plan().task_tokens
+    assert tokens is not None and tokens.embeddings.dtype == torch.float32
+    rows = tokens.embeddings[tokens.known_tasks[OTHER_TASK]]
+    assert torch.equal(rows, recipe._task_texts[OTHER_TASK][0].float())
+
+
+def test_the_bundle_runs_any_known_task_and_refuses_others(tmp_path, monkeypatch):
+    """After `set_task`, every chunk of the bundle plays the new task as a bundle exported for that task alone
+    does, the exported task's actions come back after switching back, and a task the bundle does not know is
+    refused."""
+    tiny_praxis.save_checkpoint(tmp_path / "checkpoint")
+    use_plugins(monkeypatch, "torch_backend", "tiny_praxis")
+    for name, task, known_tasks in (("bundle", tiny_praxis.TASK, [OTHER_TASK]), ("other", OTHER_TASK, [])):
+        export(
+            [
+                "--backend.type=torch_test",
+                f"--policy.path={tmp_path / 'checkpoint'}",
+                f"--output_dir={tmp_path / name}",
+                f"--task={task}",
+                f"--known_tasks={json.dumps(known_tasks)}",
+            ]
+        )
+    bundle = Bundle.read(tmp_path / "bundle")
+    assert not (bundle.path / TOKENIZER).exists()
+    case = load_file(bundle.path / TEST_CASE)
+    frames = [
+        {name: values[tick] for name, values in case.items() if name not in (ACTION, NOISE)}
+        for tick in range(len(case[ACTION]))
+    ]
+    engine = BundleEngine(bundle)
+
+    def play(engine: BundleEngine, task: str | None = None) -> np.ndarray:
+        # Every chunk of the test case, so the later chunks' program reads the task too.
+        if task is not None:
+            engine.set_task(task)
+        engine.reset()
+        return engine._play(frames, case[NOISE])[0]
+
+    assert engine._encode(OTHER_TASK)[TASK_LENGTH].tolist() == [2]
+    other = play(engine, OTHER_TASK)
+    np.testing.assert_allclose(other, play(BundleEngine(Bundle.read(tmp_path / "other"))), rtol=0, atol=1e-4)
+    exported = play(engine, tiny_praxis.TASK)
+    np.testing.assert_allclose(exported, case[ACTION], atol=bundle.manifest.tolerance)
+    assert not np.allclose(other, exported, atol=1e-3)
+    with pytest.raises(ValueError, match="runs only the tasks known at export"):
+        engine.set_task("close the drawer")
+    assert engine.task == tiny_praxis.TASK
+
+
+def test_one_known_task_leaves_the_programs_as_they_are(tmp_path, monkeypatch):
+    """`--known_tasks` naming only the exported task keeps the text in the programs, with no task inputs."""
+    recipe = make_recipe(tmp_path / "checkpoint", monkeypatch, known_tasks=[tiny_praxis.TASK])
+    parts = {part.name: part for part in recipe.parts()}
+    assert recipe.plan().task_tokens is None
+    for name in ("sample_first", "sample"):
+        assert TASK_EMBEDDINGS not in parts[name].inputs and parts[name].module.text is not None
+        assert not parts[name].module.masked
 
 
 def test_the_test_case_holds_three_chunks_of_actions_and_noise(tmp_path, monkeypatch):
@@ -823,7 +950,10 @@ def test_quantized_experts_in_tensorrt_take_the_checkpoint_dtype_when_none_is_se
     _refuse_loading(monkeypatch)
     monkeypatch.setattr(export_praxis, "_check_torch_tensorrt", lambda cfg: None)
     cfg = SimpleNamespace(
-        policy=tiny_lerobot_config(dtype=None), backend=ExecuTorchTensorRTConfig(), quantize="fp8"
+        policy=tiny_lerobot_config(dtype=None),
+        backend=ExecuTorchTensorRTConfig(),
+        quantize="fp8",
+        max_task_tokens=None,
     )
     with pytest.raises(LoadedPolicyError):
         PraxisExportRecipe.load(cfg)

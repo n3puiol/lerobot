@@ -21,7 +21,7 @@ import contextlib
 import math
 import os
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal
 
@@ -197,6 +197,9 @@ class ExportConfig:
     # Defaults to the recipe's: a little more than the longest task known at export, as far as the policy's
     # prompt has room.
     max_task_tokens: int | None = None
+    # More tasks the bundle runs ready to use, beside `task` (and the dataset's, for a recipe that adds them), for a
+    # policy whose bundle takes the task, such as pi0.5 or Praxis-1. Praxis-1's bundle runs only these and `task`.
+    known_tasks: list[str] = field(default_factory=list)
     # Seeds the random test case.
     seed: int = 1000
     # Compute in fewer bits, with a mode the backend offers, such as `fp8` with `executorch_tensorrt`, or one the
