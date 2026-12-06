@@ -108,9 +108,13 @@ class AttentionBlocks:
     ``runs`` holds ``(row_start, row_end, key_ranges)`` for every run of equal mask rows, in row order.
     The chunk-causal masks of the towers have a few such runs, so their attention is a few unmasked
     attentions over slices of the keys (``_split_flex_attention``).
+
+    ``key_bias`` is ``(start, bias)``: an additive float bias over the keys ``start : start + len(bias)``,
+    with ``-inf`` for the keys no query may attend, such as the rows of a padded text.
     """
 
     runs: tuple[tuple[int, int, KeyRanges], ...]
+    key_bias: tuple[int, Tensor] | None = None
 
     @classmethod
     def from_mask(cls, mask: Tensor) -> AttentionBlocks:
@@ -140,7 +144,25 @@ class AttentionBlocks:
             row_start, row_end = max(row_start, start), min(row_end, end)
             if row_start < row_end:
                 runs.append((row_start - start, row_end - start, ranges))
-        return AttentionBlocks(tuple(runs))
+        return AttentionBlocks(tuple(runs), self.key_bias)
+
+    def bias_of(self, ranges: KeyRanges) -> Tensor | None:
+        """The key bias over the keys of ``ranges``, in order, or None when they hold no biased key."""
+        if self.key_bias is None:
+            return None
+        start, bias = self.key_bias
+        end = start + bias.shape[0]
+        if not any(begin < end and stop > start for begin, stop in ranges):
+            return None
+        parts = []
+        for begin, stop in ranges:
+            low, high = min(max(begin, start), stop), max(min(stop, end), begin)
+            parts += [
+                bias.new_zeros(low - begin),
+                bias[low - start : high - start],
+                bias.new_zeros(stop - high),
+            ]
+        return torch.cat([part for part in parts if part.numel()])
 
     def attended_from_outside(self, start: int, end: int) -> bool:
         """Whether a query row outside ``start:end`` attends a key inside it."""
@@ -200,7 +222,8 @@ def _split_flex_attention(
     A dense masked SDPA computes every (query, key) pair, also the masked ones: about twice the work
     on the towers' masks. Here each run of rows attends only its key ranges, and runs of the same
     shape go through one SDPA as a batch. Masked keys add nothing to the softmax, so this is the same
-    attention in another reduction order. A ``BlockMask`` falls back to the dense form.
+    attention in another reduction order. A run whose keys hold some of ``AttentionBlocks.key_bias`` takes
+    it as an additive mask. A ``BlockMask`` falls back to the dense form.
     """
     if not isinstance(block_mask, AttentionBlocks):
         return _dense_flex_attention(q, k, v, block_mask, scale, enable_gqa, kernel_options)
@@ -216,10 +239,22 @@ def _split_flex_attention(
             for start, _ in members:
                 pieces[start] = q.new_zeros(*q.shape[:2], rows, v.shape[-1])
             continue
+        biases = [block_mask.bias_of(ranges) for _, ranges in members]
+        mask = None
+        if any(bias is not None for bias in biases):
+            mask = torch.cat(
+                [
+                    (q.new_zeros(size) if bias is None else bias)
+                    .view(1, 1, 1, size)
+                    .expand(batch, 1, 1, size)
+                    for bias in biases
+                ]
+            )
         out = F.scaled_dot_product_attention(
             torch.cat([q[:, :, start : start + rows] for start, _ in members]),
             torch.cat([_key_slices(k, ranges) for _, ranges in members]),
             torch.cat([_key_slices(v, ranges) for _, ranges in members]),
+            attn_mask=mask,
             scale=scale,
             enable_gqa=enable_gqa,
         )

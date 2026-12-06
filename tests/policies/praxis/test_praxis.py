@@ -57,6 +57,7 @@ from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.rotation import Rotation
 
 from .tiny_model import (
+    LATENT_CHANNELS,
     TEXT_DIM,
     FakeAutoencoder,
     FakeTextEncoder,
@@ -1007,6 +1008,57 @@ def test_split_attention_plays_the_actions_of_the_dense_attention() -> None:
     finally:
         praxis_layers.set_flex_attention_mode(saved)
     torch.testing.assert_close(played["split"], played["dense"])
+
+
+def _encoder_inputs(generator: torch.Generator) -> dict:
+    """A window's anchor, the played second chunk's noised latents and the first chunk's clean ones."""
+    latents = tiny_praxis_config()["chunking"]["latents_per_chunk"]
+
+    def latent(frames: int) -> torch.Tensor:
+        return torch.randn(1, LATENT_CHANNELS, frames, 2, 8, generator=generator)
+
+    return {
+        "anchor": latent(1),
+        "clean": latent(latents),
+        "noised": latent(latents),
+        "timesteps": torch.rand(1, 1, generator=generator),
+        "first_chunk": 1,
+    }
+
+
+def test_a_padded_text_with_its_length_gives_the_encoder_outputs_of_the_unpadded_text() -> None:
+    """The padded rows' keys are hidden from every attention, on the first call and the cached ones, so the
+    noised tokens' outputs and the taps of the other rows are the unpadded text's (float32, up to rounding)."""
+    encoder = make_tiny_policy(seed=7, dtype=torch.float32).model.backbone.encoder
+    generator = torch.Generator().manual_seed(0)
+    inputs = _encoder_inputs(generator)
+    text = torch.randn(1, 3, TEXT_DIM, generator=generator)
+    padded = torch.cat([text, torch.randn(1, 5, TEXT_DIM, generator=generator)], dim=1)
+    saved = praxis_layers.flex_attention_mode()
+    outs = {}
+    try:
+        praxis_layers.set_flex_attention_mode("split")
+        with torch.no_grad():
+            for name, texts, lengths in (
+                ("unpadded", [text], None),
+                ("padded", [padded], [torch.tensor([3])]),
+            ):
+                contexts = [praxis_layers.ContextCache()]
+                calls = [
+                    encoder.forward_chunk_causal_pair(
+                        texts, **inputs, contexts=contexts, text_lengths=lengths
+                    )[0]
+                    for _ in range(2)
+                ]
+                outs[name] = calls
+    finally:
+        praxis_layers.set_flex_attention_mode(saved)
+    for (cond, taps), (padded_cond, padded_taps) in zip(outs["unpadded"], outs["padded"], strict=True):
+        torch.testing.assert_close(padded_cond, cond)
+        start, n_text = taps.global_spans["text"]
+        for tap, padded_tap in zip(taps.taps, padded_taps.taps, strict=True):
+            kept = torch.cat([padded_tap[:, : start + n_text], padded_tap[:, start + n_text + 5 :]], dim=1)
+            torch.testing.assert_close(kept, tap)
 
 
 DEVICES = [

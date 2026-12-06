@@ -31,7 +31,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 import torch.nn.functional as F  # noqa: N812
@@ -639,6 +639,7 @@ class EncoderTower(nn.Module):
         rope_shifts: tuple[int, int, int] = (0, 0, 0),
         contexts: Sequence[ContextCache] | None = None,
         first_chunk: int = 0,
+        text_lengths: Sequence[Tensor | None] | None = None,
     ) -> list[tuple[Tensor, TapFeatures]]:
         """``forward_chunk_causal`` for each text of ``texts``, such as the guided and the unguided pass.
 
@@ -657,6 +658,10 @@ class EncoderTower(nn.Module):
         clean copies of all chunks but the last. No other token attends a noised chunk, so every token gets
         what it gets in the whole window up to rounding: attention sums over fewer keys, and NVFP4 experts'
         activation scales span every token they get.
+
+        ``text_lengths`` holds, for each text, None or its real rows when the text is padded with more rows
+        (LeRobot addition). No attention reads a padded row's key, so the outputs of the real rows are those of
+        the unpadded text up to rounding, as above. It needs the split flex attention.
         """
         kk = int(timesteps.shape[1])
         frames, height, width = (int(d) for d in noised.shape[2:])
@@ -689,7 +694,7 @@ class EncoderTower(nn.Module):
         n_noised = frames * tpf
         n_clean = n_clean_frames * tpf
         inputs = []
-        for text in texts:
+        for text, length in zip(texts, text_lengths or [None] * len(texts), strict=True):
             text_tok = self.input_projections[TEXT](text)
             x = torch.cat([self.registers, anchor_tok, text_tok, *video_parts], dim=1)
             n_text = text_tok.size(1)
@@ -714,6 +719,14 @@ class EncoderTower(nn.Module):
             mask = self._tf_masks.get(
                 slots, chunk, True, x.device, _full_blocks(self.core), first_chunk * chunk
             )
+            if length is not None:
+                if not isinstance(mask, AttentionBlocks):
+                    raise ValueError(
+                        "A padded text needs the split flex attention (set_flex_attention_mode)."
+                    )
+                rows = torch.arange(n_text, device=x.device)
+                bias = torch.where(rows < length.to(x.device), 0.0, float("-inf")).to(x.dtype)
+                mask = replace(mask, key_bias=(n_reg + n_anchor, bias))
             inputs.append((x, positions, mask, n_text))
 
         core_inputs = [(x, positions, mask) for x, positions, mask, _ in inputs]
