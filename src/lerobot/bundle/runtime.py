@@ -17,10 +17,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import importlib
 import importlib.util
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -61,7 +63,8 @@ class Runtime:
 
     Args:
         load (`Callable[[Path, Path | None], Program]`):
-            Loads a program file, with its data file if the manifest names one.
+            Loads a program file, with its data file if the manifest names one, while the bundle's folder is off
+            the module search path.
         prepare (`Callable[[], None]`, *optional*):
             Runs before the programs load, and before the manifest's `runtime_imports` import when the
             runtime is registered before them. It may run more than once.
@@ -111,8 +114,7 @@ def prepare_runtime(
     `options` apply last, since a module may add what they set.
     """
     folder = None if folder is None else folder.resolve()
-    removed = [] if folder is None else _leave_search_path(folder)
-    try:
+    with off_search_path(folder):
         registered_early = runtime in RUNTIMES
         if registered_early:
             RUNTIMES[runtime].prepare()
@@ -142,10 +144,29 @@ def prepare_runtime(
                     "package that adds the runtime."
                 )
             configure(options)
+    return RUNTIMES[runtime]
+
+
+# The folder `off_search_path` keeps off the module search path, for a program that imports a module after it loads,
+# as ExecuTorch imports PyTorch at its first upload: it checks the whole bundle, not only the program's own folder.
+BUNDLE_FOLDER: contextvars.ContextVar[Path | None] = contextvars.ContextVar("BUNDLE_FOLDER", default=None)
+
+
+@contextlib.contextmanager
+def off_search_path(folder: Path | None) -> Iterator[None]:
+    """Keep `folder`, a bundle's, off the module search path, so its files cannot load as installed modules.
+
+    `BUNDLE_FOLDER` names it meanwhile.
+    """
+    removed = [] if folder is None else _leave_search_path(folder)
+    # Not an argument of `Runtime.load(path, data)`, the signature every runtime implements.
+    token = BUNDLE_FOLDER.set(None if folder is None else folder.resolve())
+    try:
+        yield
     finally:
+        BUNDLE_FOLDER.reset(token)
         for index, entry in removed:
             sys.path.insert(index, entry)
-    return RUNTIMES[runtime]
 
 
 def _leave_search_path(folder: Path) -> list[tuple[int, str]]:

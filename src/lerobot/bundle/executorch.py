@@ -17,14 +17,19 @@
 
 from __future__ import annotations
 
+import functools
 import importlib
+import logging
 import os
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 TENSOR_OUTPUT = "EXECUTORCH_PYBINDINGS_TENSOR_OUTPUT"
 
@@ -102,6 +107,20 @@ class ExecuTorchProgram:
         meta = self._method.metadata
         self._devices = [meta.input_tensor_meta(i).device() for i in range(meta.num_inputs())]
         self._dtypes = [meta.input_tensor_meta(i).dtype_name() for i in range(meta.num_inputs())]
+        bit_devices = {
+            dtype: device
+            for device, dtype in zip(self._devices, self._dtypes, strict=True)
+            if dtype in _BIT_DTYPES and device != "cpu"
+        }
+        # Asked per dtype: an ExecuTorch can pass bfloat16 to a program on its own, yet not float8.
+        self._through_torch = {
+            dtype for dtype, device in bit_devices.items() if not _passes_bits(self._from_host, device, dtype)
+        }
+        # The bundle's folder, which the engine names as the program loads: a program may sit in a folder of its own.
+        # Here, since the runtime module imports this one.
+        from .runtime import BUNDLE_FOLDER
+
+        self._folder = BUNDLE_FOLDER.get() or path.parent.resolve()
 
     def __call__(self, *inputs: Any) -> tuple[Any, ...]:
         """Run the program; its outputs stay where it writes them."""
@@ -112,7 +131,12 @@ class ExecuTorchProgram:
         )
 
     def to_numpy(self, value: Any) -> np.ndarray:
-        """An output as a host array."""
+        """An output, or a value `place` uploaded through PyTorch, as a host array."""
+        if not hasattr(value, "to_host"):
+            # A torch tensor, from `place` or from bindings that loaded before `prepare` and return torch tensors.
+            if str(value.dtype).removeprefix("torch.") in _BIT_DTYPES:
+                return _download_bits(value)
+            return value.cpu().numpy()
         return np.asarray(value if str(value.device) == "cpu" else value.to_host())
 
     def place(self, index: int, value: Any) -> Any:
@@ -133,12 +157,59 @@ class ExecuTorchProgram:
         index = int(device.removeprefix("cuda:"))
         if dtype in _BIT_DTYPES and value.dtype.kind == "u":
             # NumPy has no bfloat16 or float8, so a bundle keeps a value of such a dtype, such as a weight, as its bits.
-            try:
-                return self._from_host(value, index, dtype=dtype)
-            except TypeError as error:
-                raise RuntimeError(
-                    f"This bundle passes {dtype} values as their bits, which needs an ExecuTorch whose "
-                    f"ExecuTorchResult.from_host takes a dtype ({error}). Upgrade ExecuTorch, or export the policy "
-                    "again without --weights_as_inputs."
-                ) from error
+            if dtype in self._through_torch:
+                _import_torch(self._folder)
+                return _upload_bits(value, dtype, device)
+            return self._from_host(value, index, dtype=dtype)
         return self._from_host(value, index)
+
+
+@functools.cache
+def _passes_bits(from_host: Any, device: str, dtype: str) -> bool:
+    """Whether ExecuTorch passes a value of `dtype`, kept as its bits, to a program on its own.
+
+    Asked once, with a value of one element, the way a program reads it: uploaded by `ExecuTorchResult.from_host`,
+    which takes no dtype before pytorch/executorch#24321, then read through DLPack, which has no float8 before
+    pytorch/executorch#25098.
+    """
+    bits: np.ndarray = np.zeros(1, np.uint16 if dtype == "bfloat16" else np.uint8)
+    try:
+        from_host(bits, int(device.removeprefix("cuda:")), dtype=dtype).__dlpack__()
+    except (TypeError, ValueError):
+        logger.warning(
+            "This ExecuTorch cannot pass %s values to a program on its own, so the bundle imports PyTorch when it "
+            "uploads one from the host. A newer ExecuTorch, a nightly today, has pytorch/executorch#24321 and "
+            "#25098 and passes them without PyTorch.",
+            dtype,
+        )
+        return False
+    return True
+
+
+def _upload_bits(bits: np.ndarray, dtype: str, device: str) -> Any:
+    """`bits` copied to `device` as a torch tensor of `dtype`, which ExecuTorch 1.6.0 takes as an input."""
+    torch = importlib.import_module("torch")
+    return torch.from_numpy(bits).view(getattr(torch, dtype)).to(device)
+
+
+def _import_torch(folder: Path) -> None:
+    """Import PyTorch to upload a value, never from `folder`, the bundle's: checked as a bundle's own modules are."""
+    if "torch" in sys.modules:
+        return
+    # Here, since the runtime module imports this one.
+    from .runtime import _loads_from, off_search_path
+
+    with off_search_path(folder):
+        if _loads_from("torch", folder):
+            raise ValueError(
+                "PyTorch, which uploads this bundle's bfloat16 and float8 inputs, would load from the bundle folder. "
+                "A bundle runs only installed modules."
+            )
+        importlib.import_module("torch")
+
+
+def _download_bits(tensor: Any) -> np.ndarray:
+    """The bits of `tensor`, a torch tensor of a dtype NumPy lacks, in host memory."""
+    # Loaded, since the tensor exists, so nothing imports while the bundle's folder may be on the module search path.
+    torch = sys.modules["torch"]
+    return tensor.view(torch.uint16 if tensor.element_size() == 2 else torch.uint8).cpu().numpy()

@@ -48,7 +48,7 @@ from .manifest import (
     Bundle,
     BundleManifest,
 )
-from .runtime import Program, prepare_runtime
+from .runtime import Program, off_search_path, prepare_runtime
 from .target import check_runtime_versions, check_target
 from .task_tokens import TaskEncoder
 
@@ -193,12 +193,14 @@ class BundleEngine:
         runtime = prepare_runtime(
             manifest.runtime, manifest.runtime_imports, manifest.runtime_options, bundle.path
         )
-        programs = {
-            name: runtime.load(
-                bundle.path / files.file, None if files.data is None else bundle.path / files.data
-            )
-            for name, files in manifest.programs.items()
-        }
+        # A runtime may import a module as a program loads, or keep `BUNDLE_FOLDER` for one it imports later.
+        with off_search_path(bundle.path):
+            programs = {
+                name: runtime.load(
+                    bundle.path / files.file, None if files.data is None else bundle.path / files.data
+                )
+                for name, files in manifest.programs.items()
+            }
         # The runs of each chunk since a reset; the last list runs for every chunk after the first ones.
         self._chunk_runs = [[(run, programs[run.program]) for run in runs] for runs in chunks]
         # Each run gets the constants once, where its program reads them, rather than a copy on every chunk.

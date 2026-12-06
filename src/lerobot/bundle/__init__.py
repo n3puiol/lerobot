@@ -14,8 +14,8 @@
 
 """The bundle format and its program runtimes.
 
-Nothing here imports PyTorch, so the `lerobot-export` parent process and a process that only runs a bundle's
-programs can load these modules without it.
+These modules do not import PyTorch when they load, so the `lerobot-export` parent process and a process that only
+runs a bundle's programs can load them without it.
 """
 
 from .action_tokens import CLEAN_UP, ActionDecoder

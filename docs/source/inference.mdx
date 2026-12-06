@@ -30,7 +30,7 @@ The same behavior applies to `RolloutConfig(device=...)` with `build_rollout_con
 
 ### Running a compiled policy
 
-To run a bundle folder written by `lerobot-export`, use `lerobot-rollout --bundle.path=<folder>`. It runs the compiled programs and never imports PyTorch. See [Compiled Policies](./export).
+To run a bundle folder written by `lerobot-export`, use `lerobot-rollout --bundle.path=<folder>`. It runs the compiled programs and does not import PyTorch, with one exception on ExecuTorch 1.6. See [Compiled Policies](./export).
 
 ---
 
