@@ -21,7 +21,7 @@ of the untraced call.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import pytest
 import torch
@@ -128,6 +128,18 @@ def test_to_device_async_gives_the_values_of_to() -> None:
         assert back.data_ptr() == got.data_ptr()
 
 
+def test_to_device_async_exports_as_a_plain_copy() -> None:
+    """torch.export runs fake tensors, which cannot be pinned: the copy to a GPU is a plain `.to`."""
+
+    class Move(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return to_device_async(x, torch.device("cuda"))
+
+    program = torch.export.export(Move(), (torch.zeros(4, dtype=torch.long),), strict=False)
+    targets = [str(node.target) for node in program.graph.nodes if node.op == "call_function"]
+    assert not [target for target in targets if "pin_memory" in target], targets
+
+
 def test_rotary_table_keeps_one_frequency_copy_per_device() -> None:
     rope = RotaryEmbedding(dim=16, effective_dim=8)
     positions = torch.arange(12, dtype=torch.long)[None] * 1_000_003
@@ -139,16 +151,24 @@ def test_rotary_table_keeps_one_frequency_copy_per_device() -> None:
     assert rope._theta_on[positions.device].dtype == torch.float64
 
 
+@pytest.mark.parametrize("more_action_steps", [0, 3])
 @pytest.mark.parametrize(("depth", "steps", "shift", "cfg", "cfg_v"), CASES)
 def test_skip_last_video_keeps_the_action_bits(
-    monkeypatch: pytest.MonkeyPatch, depth: int, steps: int, shift: float, cfg: float, cfg_v: float
+    monkeypatch: pytest.MonkeyPatch,
+    depth: int,
+    steps: int,
+    shift: float,
+    cfg: float,
+    cfg_v: float,
+    more_action_steps: int,
 ) -> None:
     """The last step without its video decoder: the same action bits, no video.
 
     The last step runs its guided pass with ``decode=False``, and its unguided pass only when the
-    action scale reads it (also without the decoder). The earlier steps are unchanged.
+    action scale reads it (also without the decoder). The earlier steps are unchanged. With more
+    action steps than steps, the actions take their own path and skip the same passes.
     """
-    settings = _settings(steps, shift, cfg, cfg_v)
+    settings = replace(_settings(steps, shift, cfg, cfg_v), action_steps=steps + more_action_steps)
     out, calls_of = {}, {}
     for skip in (False, True):
         calls = Calls()

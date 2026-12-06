@@ -593,6 +593,7 @@ class PraxisPolicy(PreTrainedPolicy):
         self.variant = model_variant(config.model_config)
         self.sampler_settings = SamplerSettings(
             num_steps=config.num_steps,
+            action_steps=config.action_steps,
             t_shift=config.t_shift,
             cfg_scale=config.cfg_scale,
             cfg_video_scale=config.cfg_video_scale,

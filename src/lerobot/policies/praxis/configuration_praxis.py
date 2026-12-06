@@ -106,6 +106,11 @@ class PraxisConfig(PreTrainedConfig):
         max_context_chunks: Executed chunks kept as context (0 to 3).
         precompute_context: On CUDA, encode context and plan video passes during queued playback.
         num_steps: Euler steps of the flow sampler per call.
+        action_steps: Euler steps of the actions per call, at least ``num_steps``
+            (``None`` = ``num_steps``). With more, the actions step on a grid of their own
+            and each section of action steps reads the action expert's inputs of one
+            video step, so the video backbone runs only ``num_steps`` times. Unlike the
+            upstream sub-stepping, it need not be a multiple of ``num_steps``.
         t_shift: Shift of the timestep grid (1.0 = uniform).
         cfg_scale: Text guidance scale of the actions (1.0 = off).
         cfg_video_scale: Text guidance scale of the video (1.0 = off).
@@ -151,6 +156,7 @@ class PraxisConfig(PreTrainedConfig):
 
     # The recommended sampler settings of `praxis-1-droid` (the praxis repository's `configs/inference_droid.yaml`).
     num_steps: int = 2
+    action_steps: int | None = None
     t_shift: float = 12.5
     cfg_scale: float = 1.0
     cfg_video_scale: float = 4.0
@@ -213,6 +219,8 @@ class PraxisConfig(PreTrainedConfig):
             )
         if self.num_steps < 1:
             raise ValueError(f"num_steps must be >= 1, got {self.num_steps}")
+        if self.action_steps is not None and self.action_steps < self.num_steps:
+            raise ValueError(f"action_steps must be >= num_steps={self.num_steps}, got {self.action_steps}")
         if self.text_pad_to_multiple_of < 1:
             raise ValueError(f"text_pad_to_multiple_of must be >= 1, got {self.text_pad_to_multiple_of}")
         if not 1 <= self.n_action_steps <= self.chunk_size:

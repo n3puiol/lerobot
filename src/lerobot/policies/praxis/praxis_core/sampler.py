@@ -145,6 +145,15 @@ def window_time_grid(num_steps: int, shift: float = 1.0) -> list[float]:
     return [float(t) for t in ts]
 
 
+def video_step_of_action_step(step: int, num_steps: int, action_steps: int) -> int:
+    """Return the video step whose backbone taps action step ``step`` reads (LeRobot addition).
+
+    With ``action_steps >= num_steps``, the action steps split into ``num_steps`` sections in order, as evenly as
+    whole steps allow, and each section reads the taps of its video step.
+    """
+    return step * num_steps // action_steps
+
+
 def seeded_normal(shape: Sequence[int], seed: int, salt: int) -> torch.Tensor:
     """Return float32 standard normal noise drawn on the CPU.
 

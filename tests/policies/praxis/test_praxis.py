@@ -38,13 +38,26 @@ from lerobot.policies.praxis.configuration_praxis import (
     PraxisConfig,
 )
 from lerobot.policies.praxis.modeling_praxis import OBS_SCENE_SEED, PraxisPolicy
-from lerobot.policies.praxis.praxis_core import vae
-from lerobot.policies.praxis.praxis_core.checkpoint import save_checkpoint, verify_checksums
+from lerobot.policies.praxis.praxis_core import layers as praxis_layers, model as praxis_model, vae
+from lerobot.policies.praxis.praxis_core.action_expert import (
+    ActionExpert,
+    build_trunk_rope_masks,
+    run_expert_on_taps_k,
+    trunk_cross_attention_blocks,
+)
+from lerobot.policies.praxis.praxis_core.backbone import teacher_forcing_mask
+from lerobot.policies.praxis.praxis_core.checkpoint import (
+    EXPERT_TRUNK_ROPE,
+    save_checkpoint,
+    verify_checksums,
+)
+from lerobot.policies.praxis.praxis_core.sampler import window_time_grid
 from lerobot.policies.praxis.processor_praxis import droid7_to_pose8, pose8_to_droid7, pose12_grip_to_droid7
 from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.rotation import Rotation
 
 from .tiny_model import (
+    TEXT_DIM,
     FakeAutoencoder,
     FakeTextEncoder,
     fake_observation,
@@ -183,6 +196,8 @@ def test_config_rejects_bad_values() -> None:
         tiny_lerobot_config(n_action_steps=25)
     with pytest.raises(ValueError, match="max_context_chunks"):
         tiny_lerobot_config(max_context_chunks=4)
+    with pytest.raises(ValueError, match="action_steps"):
+        tiny_lerobot_config(num_steps=3, action_steps=2)
     config = tiny_lerobot_config()
     config.input_features.pop("observation.images.wrist")
     with pytest.raises(ValueError, match="camera inputs"):
@@ -859,3 +874,881 @@ def test_to_another_device_selects_its_attention_kernels() -> None:
     assert policy.attention_backend == "triton" and policy.model.action_expert.attention == "sdpa"
     assert all(m.backend == "triton" and m._kernel_options is None for m in attention)
     assert all(t._tf_masks.block_size == block for t in towers)
+
+
+def test_a_causal_convolution_pads_in_the_autocast_dtype_with_the_same_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under autocast the padding runs in the convolution's own dtype, half the bytes of float32, and since the
+    zeros it adds are exact, the output has the bits of padding in float32."""
+    generator = torch.Generator().manual_seed(0)
+    conv = vae.CausalConv3d(4, 6, kernel_size=3, padding=1)
+    x = torch.randn(1, 4, 3, 5, 7, generator=generator)
+    pad, padded = torch.nn.functional.pad, []
+    monkeypatch.setattr(
+        vae.F, "pad", lambda t, *args, **kwargs: padded.append(t.dtype) or pad(t, *args, **kwargs)
+    )
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        out = conv(x)
+        reference = torch.nn.Conv3d.forward(conv, pad(x, list(conv._pad)))
+    assert padded == [torch.bfloat16]
+    assert out.dtype == torch.bfloat16 and torch.equal(out, reference)
+
+
+def test_vae_encoder_takes_the_whole_clip_in_one_pass() -> None:
+    """The encoder is causal, so the whole clip in one pass gives the latents of the chunk-by-chunk stream."""
+    torch.manual_seed(0)
+    # A small encoder in float64, so that only the math is compared and not the rounding.
+    encoder = vae.Encoder(dim=8, z_dim=8).double().eval()
+    clip = torch.randn(1, 12, 13, 32, 32, dtype=torch.float64)
+    caches = vae.Caches(vae.count_causal_convs(encoder))
+    chunks = []
+    with torch.no_grad():
+        for i in range(1 + (clip.shape[2] - 1) // 4):
+            caches.index = 0
+            chunks.append(
+                encoder(clip[:, :, :1] if i == 0 else clip[:, :, 1 + 4 * (i - 1) : 1 + 4 * i], caches)
+            )
+        whole = encoder(clip, None)
+    torch.testing.assert_close(whole, torch.cat(chunks, dim=2))
+
+
+def test_set_autoencoder_kernels_runs_each_norm_step_and_patch_average_of_the_encoder() -> None:
+    """An export gives each norm and SiLU step and each patch average of the encoder to its compiler as one
+    operation."""
+    torch.manual_seed(0)
+    encoder = vae.Encoder(dim=8, z_dim=8).double().eval()
+    for parameter in encoder.parameters():
+        torch.nn.init.normal_(parameter, std=0.3)
+    clip = torch.randn(1, 12, 9, 32, 32, dtype=torch.float64)
+    calls = []
+
+    def norm_silu(x, gamma):
+        calls.append(("norm", x.shape[1]))
+        return torch.nn.functional.silu(
+            torch.nn.functional.normalize(x, dim=1) * x.shape[1] ** 0.5 * gamma + 0.0
+        )
+
+    def avg_down(x, factor_t):
+        calls.append(("average", factor_t))
+        b, c, t, h, w = x.shape
+        patches = x.view(b, c, t // factor_t, factor_t, h // 2, 2, w // 2, 2).permute(0, 1, 3, 5, 7, 2, 4, 6)
+        return patches.reshape(b, c * factor_t, 4, t // factor_t, h // 2, w // 2).mean(2)
+
+    def run(kernels):
+        try:
+            vae.set_autoencoder_kernels(kernels)
+            return encoder(clip, None)
+        finally:
+            vae.set_autoencoder_kernels(None)
+
+    with torch.no_grad():
+        expected = encoder(clip, None)
+        torch.testing.assert_close(run(vae.AutoencoderKernels(norm_silu, avg_down)), expected)
+        # 4 norms in each down block and in the middle, 1 in the head, and the average of each down block that
+        # halves the pixels: with 2 time taps where it also halves the frames.
+        norms = [8] * 5 + [16] * 4 + [32] * 12
+        assert sorted(calls) == sorted(
+            [*(("norm", c) for c in norms), ("average", 1), ("average", 2), ("average", 2)]
+        )
+        no_norms = run(vae.AutoencoderKernels(lambda x, gamma: torch.zeros_like(x), avg_down))
+        no_averages = run(vae.AutoencoderKernels(norm_silu, lambda x, factor_t: avg_down(x, factor_t) * 0))
+        assert not torch.allclose(no_norms, expected)
+        assert not torch.allclose(no_averages, expected)
+        torch.testing.assert_close(encoder(clip, None), expected)
+
+
+@pytest.mark.parametrize(
+    ("slots", "clean_past", "runs"),
+    [
+        # Encoder: 2 global slots, 2 noised chunks of 2 frames, the clean chunk.
+        ([("global", 1, 3), ("global", 1, 5), ("noised", 4, 6), ("clean", 2, 6)], True, 4),
+        # Decoder: registers and 2 noised chunks.
+        ([("global", 1, 2), ("noised", 4, 6)], False, 3),
+    ],
+)
+def test_split_attention_is_the_attention_of_the_dense_mask(
+    slots: list[tuple[str, int, int]], clean_past: bool, runs: int
+) -> None:
+    """The split attention covers exactly the pairs of the mask, and computes the dense masked attention."""
+    n = sum(frames * tokens for _, frames, tokens in slots)
+    mask = teacher_forcing_mask(slots, 2, clean_past, 128, torch.device("cpu"), False)
+    dense = mask.mask_mod(None, None, torch.arange(n)[:, None], torch.arange(n)[None, :])
+    blocks = praxis_layers.AttentionBlocks.from_block_mask(mask)
+    covered = torch.zeros(n, n, dtype=torch.bool)
+    for start, end, ranges in blocks.runs:
+        for begin, stop in ranges:
+            covered[start:end, begin:stop] = True
+    assert torch.equal(covered, dense)
+    assert len(blocks.runs) == runs
+    generator = torch.Generator().manual_seed(0)
+    q, k, v = (torch.randn(2, h, n, 8, generator=generator, dtype=torch.float64) for h in (4, 2, 2))
+    expected = praxis_layers._dense_flex_attention(q, k, v, mask, enable_gqa=True)
+    torch.testing.assert_close(
+        praxis_layers._split_flex_attention(q, k, v, blocks, enable_gqa=True), expected
+    )
+
+
+def test_split_attention_plays_the_actions_of_the_dense_attention() -> None:
+    """The towers take the masks' runs in the split mode and play the dense mode's actions (float32, so that
+    the two reduction orders differ only in the last bits)."""
+    played = {}
+    saved = praxis_layers.flex_attention_mode()
+    try:
+        for mode in ("dense", "split"):
+            policy = make_tiny_policy(seed=6, dtype=torch.float32)
+            praxis_layers.set_flex_attention_mode(mode)
+            policy.reset()
+            played[mode] = policy.select_action(fake_observation(0))
+            masks = list(policy.model.backbone.encoder._tf_masks._entries.values())
+            assert masks and all(
+                isinstance(m, praxis_layers.AttentionBlocks) == (mode == "split") for m in masks
+            )
+    finally:
+        praxis_layers.set_flex_attention_mode(saved)
+    torch.testing.assert_close(played["split"], played["dense"])
+
+
+DEVICES = [
+    "cpu",
+    pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")),
+]
+
+
+# (global tokens, clean frames, noised frames, chunk size, window, include noised): the expert's cross layouts.
+EXPERT_CROSS_LAYOUTS = {
+    "serve: 2 noised chunks and 1 clean chunk": (4, 3, 6, 3, 9, True),
+    "serve, clean frames only": (4, 3, 6, 3, 9, False),
+    "2 noised chunks, short window": (4, 3, 6, 3, 1, True),
+    "1 noised chunk, short window": (4, 6, 3, 3, 2, True),
+    "noised = clean + 1, a partial chunk": (4, 2, 3, 2, 5, True),
+    "no clean frames, a partial chunk": (4, 0, 7, 3, 7, True),
+    "no key": (0, 0, 3, 3, 3, False),
+}
+
+
+def _expert_cross_layout(name: str) -> dict[str, int | bool]:
+    n_g, n_c, n_noised, chunk, window, include_noised = EXPERT_CROSS_LAYOUTS[name]
+    return {
+        "num_action_tokens": n_noised,
+        "num_future_per_chunk": 2,
+        "chunk_size": chunk,
+        "num_clean_frames": n_c,
+        "num_noised_frames": n_noised,
+        "tokens_per_frame": 2,
+        "window_size": window,
+        "num_global_tokens": n_g,
+        "include_noised": include_noised,
+    }
+
+
+@pytest.mark.parametrize("name", list(EXPERT_CROSS_LAYOUTS))
+def test_the_expert_cross_attention_blocks_are_the_runs_of_its_mask(name: str) -> None:
+    """Blocks from the layout are the runs of the dense cross mask. A query without a key keeps the mask."""
+    layout = _expert_cross_layout(name)
+    cross, _ = build_trunk_rope_masks(**layout, device=torch.device("cpu"), block=False)
+    runs = praxis_layers.AttentionBlocks.from_mask(cross)
+    blocks = trunk_cross_attention_blocks(**layout)
+    if name == "no key":
+        assert blocks is None and not runs.runs[0][2]
+    else:
+        assert blocks == runs
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", [name for name in EXPERT_CROSS_LAYOUTS if name != "no key"])
+def test_the_split_expert_cross_attention_computes_the_masked_attention(
+    name: str, device: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In the split mode the expert's cross attention runs one unmasked SDPA per distinct set of attended keys
+    and gives the masked attention's output (float64, so that the two forms differ only in the last bits)."""
+    layout = _expert_cross_layout(name)
+    n_g, n_c, n_noised = layout["num_global_tokens"], layout["num_clean_frames"], layout["num_noised_frames"]
+    head_dim = int(EXPERT_TRUNK_ROPE["dim"])
+    torch.manual_seed(0)
+    expert = (
+        ActionExpert(
+            action_patch_dim=4,
+            proprio_patch_dim=3,
+            trunk_dim=16,
+            dim=2 * head_dim,
+            num_layers=2,
+            num_heads=2,
+            head_dim=head_dim,
+            num_future_per_chunk=layout["num_future_per_chunk"],
+            clean_only_conditioning=not layout["include_noised"],
+            rope=dict(EXPERT_TRUNK_ROPE),
+        )
+        .double()
+        .to(device)
+    )
+    generator = torch.Generator().manual_seed(0)
+    kv_len = n_g + (n_c + n_noised) * layout["tokens_per_frame"]
+    inputs = {
+        "noised_action_latents": torch.randn(1, n_noised, 4, generator=generator, dtype=torch.float64).to(
+            device
+        ),
+        "action_timesteps": torch.rand(1, generator=generator, dtype=torch.float64).to(device),
+        "trunk_features": [
+            torch.randn(1, kv_len - n_g, 16, generator=generator, dtype=torch.float64).to(device)
+        ],
+        "global_tokens": torch.randn(1, n_g, 16, generator=generator, dtype=torch.float64).to(device),
+        "proprio_latents": torch.randn(1, n_noised, 3, generator=generator, dtype=torch.float64).to(device),
+        "kv_rope_ids": (torch.arange(kv_len)[None] * 3).to(device),
+        **{k: layout[k] for k in ("chunk_size", "num_clean_frames", "num_noised_frames", "tokens_per_frame")},
+        "window_size": layout["window_size"],
+    }
+    sdpa = torch.nn.functional.scaled_dot_product_attention
+    calls: list[tuple[bool, int, int]] = []
+
+    def recorded(q, k, v, attn_mask=None, **kwargs):
+        calls.append((attn_mask is not None, q.shape[-2], k.shape[-2]))
+        return sdpa(q, k, v, attn_mask=attn_mask, **kwargs)
+
+    monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", recorded)
+    out, cross_calls = {}, {}
+    saved = praxis_layers.flex_attention_mode()
+    try:
+        for mode in ("dense", "split"):
+            praxis_layers.set_flex_attention_mode(mode)
+            calls.clear()
+            with torch.no_grad():
+                out[mode] = expert.forward_trunk_rope(**inputs)
+            cross_calls[mode] = calls[:-1]  # the last call is the self-attention layer's
+    finally:
+        praxis_layers.set_flex_attention_mode(saved)
+    torch.testing.assert_close(out["split"], out["dense"])
+    blocks = trunk_cross_attention_blocks(**layout)
+    assert blocks is not None
+    q_len = blocks.runs[-1][1]
+    groups: dict = {}
+    for start, end, ranges in blocks.runs:
+        groups[ranges] = groups.get(ranges, 0) + end - start
+    assert cross_calls["dense"] == [(True, q_len, kv_len)]
+    expected = [(False, rows, sum(end - start for start, end in ranges)) for ranges, rows in groups.items()]
+    assert cross_calls["split"] == expected
+
+
+def _count_grouped_mm(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Count the grouped GEMMs from now on: one entry per call."""
+    calls: list[int] = []
+    grouped_mm = torch._grouped_mm
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return grouped_mm(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "_grouped_mm", counted)
+    return calls
+
+
+def _randn(generator: torch.Generator, *shape: int) -> torch.Tensor:
+    return torch.randn(*shape, generator=generator).to(torch.bfloat16)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_moe_forward_pair_gives_each_input_the_bits_of_forward(
+    monkeypatch: pytest.MonkeyPatch, device: str
+) -> None:
+    """Each input keeps its own token chunks of 40. Chunk k of both inputs runs one pair of grouped GEMMs."""
+    ffn = make_tiny_policy().model.backbone.encoder.core.blocks[1].ffn.to(device)
+    generator = torch.Generator().manual_seed(0)
+    xs = [_randn(generator, 1, n, 64).to(device) for n in (90, 30)]
+    calls = _count_grouped_mm(monkeypatch)
+    with torch.no_grad():
+        alone = [ffn(x) for x in xs]
+        assert len(calls) == 2 * (3 + 1)
+        paired = ffn.forward_pair(xs)
+    assert len(calls) == 2 * (3 + 1) + 2 * 3
+    assert all(torch.equal(a, b) for a, b in zip(alone, paired, strict=True))
+
+
+def test_moe_forward_pair_sorts_keys_that_torch_tensorrt_traces_to_topk() -> None:
+    """Torch-TensorRT converts the expert sort only when it can trace its keys to ``torch.topk``. Otherwise
+    the sort runs outside TensorRT and splits the engine, and each part holds its own copy of the experts'
+    weights."""
+    passes = pytest.importorskip(
+        "torch_tensorrt.dynamo.lowering.passes.annotate_sort_num_keys",
+        reason="the pass that counts the sort's keys comes with pytorch/TensorRT#5020",
+    )
+    from torch_tensorrt.dynamo import CompilationSettings
+
+    ffn = make_tiny_policy().model.backbone.encoder.core.blocks[1].ffn
+    generator = torch.Generator().manual_seed(0)
+    xs = tuple(_randn(generator, 1, n, 64) for n in (30, 10))  # one token chunk of 40 each
+
+    class Pair(torch.nn.Module):
+        def forward(self, *xs: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            return tuple(ffn.forward_pair(list(xs)))
+
+    with torch.no_grad():
+        graph = torch.export.export(Pair(), xs).run_decompositions().module()
+    passes.annotate_sort_num_keys(graph, CompilationSettings())
+    sorts = [node for node in graph.graph.nodes if node.target == torch.ops.aten.sort.stable]
+    assert len(sorts) == 1 and sorts[0].meta.get("_num_sort_keys") == ffn.num_experts
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_the_encoder_runs_both_captions_through_one_pass_of_the_routed_experts(
+    monkeypatch: pytest.MonkeyPatch, device: str
+) -> None:
+    """Each text gets the bits of ``forward_chunk_causal``, with half the grouped GEMMs."""
+    encoder = make_tiny_policy().model.backbone.encoder.to(device)
+    generator = torch.Generator().manual_seed(0)
+    texts = [_randn(generator, 1, 3, TEXT_DIM).to(device), _randn(generator, 1, 1, TEXT_DIM).to(device)]
+    anchor, clean, noised = (_randn(generator, 1, 192, frames, 1, 4).to(device) for frames in (1, 3, 6))
+    timesteps = _randn(generator, 1, 2).to(device)
+    calls = _count_grouped_mm(monkeypatch)
+    with torch.no_grad():
+        alone = [encoder.forward_chunk_causal(text, anchor, clean, noised, timesteps) for text in texts]
+        n_alone = len(calls)
+        paired = encoder.forward_chunk_causal_pair(texts, anchor, clean, noised, timesteps)
+    assert len(calls) - n_alone == n_alone // 2 > 0
+    for (cond, taps), (cond_paired, taps_paired) in zip(alone, paired, strict=True):
+        assert torch.equal(cond, cond_paired)
+        assert all(torch.equal(a, b) for a, b in zip(taps.taps, taps_paired.taps, strict=True))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_the_decoder_gives_each_window_of_a_batch_its_velocity_alone(device: str) -> None:
+    """The guided and the unguided pass of a step can run the decoder tower as one batch."""
+    decoder = make_tiny_policy().model.backbone.decoder.to(device)
+    generator = torch.Generator().manual_seed(0)
+    dim = decoder.registers.size(-1)
+    noised = _randn(generator, 1, 192, 6, 2, 3).to(device)
+    conds = [_randn(generator, 1, 6, 2, 3, dim).to(device) for _ in range(2)]
+    timesteps = _randn(generator, 1, 2).to(device)
+    with torch.no_grad():
+        alone = [decoder.forward_chunk_causal(noised, cond, timesteps) for cond in conds]
+        batch = decoder.forward_chunk_causal(
+            noised.expand(2, -1, -1, -1, -1), torch.cat(conds), timesteps.expand(2, -1)
+        )
+    for velocity, batched in zip(alone, batch.split(1), strict=True):
+        torch.testing.assert_close(batched, velocity)
+
+
+def test_a_chunk_without_the_noised_chunks_before_it_gets_its_whole_window_outputs() -> None:
+    """No other token attends a noised chunk, so with the noised chunk before the last left out, the last one gets
+    the encoder output, the taps and the action velocity of the whole window (float32: the attention sums in
+    another order)."""
+    model = make_tiny_policy(seed=6, dtype=torch.float32).model
+    expert = model.action_expert
+    generator = torch.Generator().manual_seed(0)
+    text = torch.randn(1, 3, TEXT_DIM, generator=generator)
+    anchor, clean, noised = (torch.randn(1, 192, frames, 1, 4, generator=generator) for frames in (1, 3, 6))
+    timesteps = torch.rand(1, 2, generator=generator)
+    actions = torch.randn(1, 6, expert.action_patch_dim, generator=generator)
+    proprio = torch.randn(1, 2, expert.embed_proprio.in_features, generator=generator)
+
+    def run(first_chunk: int) -> tuple[torch.Tensor, list[torch.Tensor], torch.Tensor]:
+        ((cond, taps),) = model.backbone.encoder.forward_chunk_causal_pair(
+            [text],
+            anchor,
+            clean,
+            noised[:, :, 3 * first_chunk :],
+            timesteps[:, first_chunk:],
+            first_chunk=first_chunk,
+        )
+        start, length = taps.noised_span
+        velocity = run_expert_on_taps_k(
+            expert,
+            taps.taps,
+            taps.embeddings,
+            taps.rope_ids,
+            global_spans=taps.global_spans,
+            noised_span=taps.noised_span,
+            clean_span=taps.clean_span,
+            n_chunks=taps.n_chunks,
+            frames_per_chunk=taps.frames_per_chunk,
+            tokens_per_frame=taps.tokens_per_frame,
+            noised_actions=actions[:, 3 * first_chunk :],
+            action_t_per_chunk=timesteps[:, first_chunk:],
+            proprio_per_chunk=proprio[:, first_chunk:],
+            first_chunk=first_chunk,
+        )
+        # The last chunk's rows of the taps: 3 frames of 4 tokens.
+        return (
+            cond[:, -3:],
+            [tap[:, start + length - 12 : start + length] for tap in taps.taps],
+            velocity[:, -3:],
+        )
+
+    with torch.no_grad():
+        whole, alone = run(0), run(1)
+    torch.testing.assert_close(alone[0], whole[0])
+    for tap_alone, tap_whole in zip(alone[1], whole[1], strict=True):
+        torch.testing.assert_close(tap_alone, tap_whole)
+    torch.testing.assert_close(alone[2], whole[2])
+
+
+def test_with_more_action_steps_each_reads_the_taps_of_its_video_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """3 video steps and 8 action steps with a guided video: the backbone runs each step for both captions, and
+    action step j runs the expert on the task caption's taps of video step min(2, 3 j // 8), at the time of j on a
+    grid of 8 steps."""
+    model = make_tiny_policy(seed=6, dtype=torch.float32).model
+    expert = model.action_expert
+    generator = torch.Generator().manual_seed(0)
+    taps_of_call: list[object] = []
+    expert_calls: list[tuple[int, float]] = []
+    forward = model.backbone.forward_chunk_causal
+    run_expert = praxis_model.run_expert_on_taps_k
+
+    def backbone(*args, **kwargs):
+        out = forward(*args, **kwargs)
+        taps_of_call.append(out.taps.taps)
+        return out
+
+    def run_expert_counted(expert, taps, *args, **kwargs):
+        call = next(i for i, call_taps in enumerate(taps_of_call) if call_taps is taps)
+        expert_calls.append((call, float(kwargs["action_t_per_chunk"][0, 0])))
+        return run_expert(expert, taps, *args, **kwargs)
+
+    monkeypatch.setattr(model.backbone, "forward_chunk_causal", backbone)
+    monkeypatch.setattr(praxis_model, "run_expert_on_taps_k", run_expert_counted)
+    settings = praxis_model.SamplerSettings(num_steps=3, action_steps=8, cfg_video_scale=2.0, t_shift=1.0)
+    model.sample_window_joint(
+        torch.randn(1, 3, TEXT_DIM, generator=generator),
+        torch.randn(1, 1, TEXT_DIM, generator=generator),
+        torch.randn(1, 192, 1, 1, 4, generator=generator),
+        [],
+        torch.randn(1, 1, expert.embed_proprio.in_features, generator=generator),
+        seed=0,
+        settings=settings,
+    )
+    assert len(taps_of_call) == 2 * 3
+    times = window_time_grid(8, 1.0)
+    # The task caption's call of each video step comes first.
+    assert expert_calls == [(2 * min(2, 3 * j // 8), pytest.approx(times[j])) for j in range(8)]
+
+
+def test_with_more_action_steps_the_sampler_traces_each_pass() -> None:
+    """The trace names of the default sampler, with one action velocity per action step and pass, each after the
+    marker of its pass and the action clock."""
+    model = make_tiny_policy(seed=6, dtype=torch.float32).model
+    generator = torch.Generator().manual_seed(0)
+    trace: list[tuple[str, object]] = []
+    settings = praxis_model.SamplerSettings(
+        num_steps=3, action_steps=8, cfg_scale=2.0, cfg_video_scale=2.0, t_shift=1.0
+    )
+    model.sample_window_joint(
+        torch.randn(1, 3, TEXT_DIM, generator=generator),
+        torch.randn(1, 1, TEXT_DIM, generator=generator),
+        torch.randn(1, 192, 1, 1, 4, generator=generator),
+        [],
+        torch.randn(1, 1, model.action_expert.embed_proprio.in_features, generator=generator),
+        seed=0,
+        settings=settings,
+        trace=lambda name, tensor: trace.append((name, tensor.tolist())),
+    )
+    names = [name for name, _ in trace]
+    assert names.count("velocity.out.video") == 2 * 3
+    assert names.count("cfg_combine.video.out") == 3
+    assert names.count("velocity.out.action") == 2 * 8 and names.count("cfg_combine.action.out") == 8
+    times = window_time_grid(8, 1.0)
+    assert [trace[i - 2 : i] for i, name in enumerate(names) if name == "velocity.in.xt_a"] == [
+        [("pass.marker", [min(2, 3 * j // 8), kind]), ("velocity.in.t_a", pytest.approx(times[j]))]
+        for j in range(8)
+        for kind in (0, 1)
+    ]
+
+
+def test_with_more_action_steps_the_actions_take_an_euler_step_on_the_action_grid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With an action velocity equal to the action clock, the actions end at the Euler sum over the grid of 8."""
+    model = make_tiny_policy(seed=6, dtype=torch.float32).model
+    generator = torch.Generator().manual_seed(0)
+    trace: dict[str, list[torch.Tensor]] = {}
+
+    def run_expert_at_its_clock(expert, taps, *args, **kwargs):
+        return torch.full_like(kwargs["noised_actions"], float(kwargs["action_t_per_chunk"][0, 0]))
+
+    monkeypatch.setattr(praxis_model, "run_expert_on_taps_k", run_expert_at_its_clock)
+    model.sample_window_joint(
+        torch.randn(1, 3, TEXT_DIM, generator=generator),
+        None,
+        torch.randn(1, 192, 1, 1, 4, generator=generator),
+        [],
+        torch.randn(1, 1, model.action_expert.embed_proprio.in_features, generator=generator),
+        seed=0,
+        settings=praxis_model.SamplerSettings(num_steps=3, action_steps=8, cfg_video_scale=1.0, t_shift=1.0),
+        trace=lambda name, tensor: trace.setdefault(name, []).append(tensor.clone()),
+    )
+    times = window_time_grid(8, 1.0)
+    moved = sum((times[j + 1] - times[j]) * times[j] for j in range(8))
+    torch.testing.assert_close(trace["out.action"][0], trace["velocity.in.xt_a"][0] + moved)
+
+
+def test_sampler_settings_refuse_fewer_action_steps_than_steps() -> None:
+    with pytest.raises(ValueError, match="action_steps >= num_steps=4"):
+        praxis_model.SamplerSettings(num_steps=4, action_steps=3)
+
+
+def test_the_encoder_context_cache_runs_only_the_noised_tokens_after_the_first_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With a context cache per text, the later calls of a window run the core on the noised tokens alone and
+    give the outputs and the taps of the whole sequence (float32: the forms differ only in the last bits)."""
+    encoder = make_tiny_policy(seed=6, dtype=torch.float32).model.backbone.encoder
+    generator = torch.Generator().manual_seed(0)
+    texts = [torch.randn(1, n, TEXT_DIM, generator=generator) for n in (3, 1)]
+    anchor, clean = (torch.randn(1, 192, frames, 1, 4, generator=generator) for frames in (1, 3))
+    noised = [torch.randn(1, 192, 6, 1, 4, generator=generator) for _ in range(3)]
+    steps = [(video, torch.rand(1, 2, generator=generator)) for video in noised]
+    rows: list[list[int]] = []
+    forward_pair = encoder.core.forward_pair
+
+    def counted(xs, *args, **kwargs):
+        rows.append([x.size(1) for x in xs])
+        return forward_pair(xs, *args, **kwargs)
+
+    monkeypatch.setattr(encoder.core, "forward_pair", counted)
+    saved = praxis_layers.flex_attention_mode()
+    try:
+        praxis_layers.set_flex_attention_mode("split")
+        contexts = [praxis_layers.ContextCache() for _ in texts]
+        with torch.no_grad():
+            for video, timesteps in steps:
+                whole = encoder.forward_chunk_causal_pair(texts, anchor, clean, video, timesteps)
+                cached = encoder.forward_chunk_causal_pair(
+                    texts, anchor, clean, video, timesteps, contexts=contexts
+                )
+                for (cond, taps), (cond_cached, taps_cached) in zip(whole, cached, strict=True):
+                    torch.testing.assert_close(cond_cached, cond)
+                    for tap, tap_cached in zip(taps.taps, taps_cached.taps, strict=True):
+                        torch.testing.assert_close(tap_cached, tap)
+    finally:
+        praxis_layers.set_flex_attention_mode(saved)
+    noised_tokens = 6 * 1 * 4
+    assert rows[1::2] == [rows[0], [noised_tokens] * 2, [noised_tokens] * 2]
+
+
+def test_with_gradients_the_decoder_modulators_keep_the_full_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With gradients on, as in training, the decoder's output and gradients are the bits of the full-row modulation
+    written out below, and each modulator maps one row per latent token: backward never sums a patch's gradients in
+    compact rows."""
+    decoder = make_tiny_policy().model.backbone.decoder
+    generator = torch.Generator().manual_seed(0)
+    (ph, pw), n_reg, dim = decoder.patch_size, decoder.registers.size(1), decoder.registers.size(-1)
+    frames, height, width = 6, 2, 3
+    cond = _randn(generator, 1, frames, height, width, dim)
+    noised = _randn(generator, 1, 192, frames, height, width)
+    timesteps = _randn(generator, 1, 2)
+    leaves: list[torch.Tensor] = []
+
+    def run() -> tuple[torch.Tensor, list[torch.Tensor]]:
+        decoder.zero_grad(set_to_none=True)
+        leaves.append(cond.clone().requires_grad_())
+        out = decoder.forward_chunk_causal(noised, leaves[-1], timesteps)
+        out.square().sum().backward()
+        return out.detach(), [leaves[-1].grad, *(p.grad for p in decoder.parameters() if p.grad is not None)]
+
+    rows: list[int] = []
+    hooks = [
+        modulator.register_forward_hook(lambda module, args, out: rows.append(args[0].size(1)))
+        for modulator in decoder.core.modulators
+    ]
+    out, grads = run()
+    for hook in hooks:
+        hook.remove()
+    core_forward = decoder.core.forward
+
+    def full_rows(x, rope_idx, x_mod, *args, **kwargs):
+        # The modulation before the compact rows: zero rows for the registers, each conditioning row over its patch.
+        up = (
+            leaves[-1][:, :, :, None, :, None, :]
+            .expand(1, frames, height, ph, width, pw, dim)
+            .reshape(1, -1, dim)
+        )
+        full = torch.cat([torch.zeros(1, n_reg, dim, dtype=up.dtype), up], dim=1)
+        return core_forward(x, rope_idx, full, *args, **kwargs)
+
+    monkeypatch.setattr(decoder.core, "forward", full_rows)
+    ref_out, ref_grads = run()
+    assert torch.equal(out, ref_out)
+    assert len(grads) == len(ref_grads) > 1
+    assert all(torch.equal(g, r) for g, r in zip(grads, ref_grads, strict=True))
+    assert rows == [n_reg + frames * height * ph * width * pw] * len(decoder.core.modulators)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_the_decoder_modulators_map_one_row_per_conditioning_token(
+    monkeypatch: pytest.MonkeyPatch, device: str
+) -> None:
+    """Each block's modulator maps the registers' rows and one row per conditioning token, not one per latent
+    token of its patch, and the decoder gives the bits of the modulation of the expanded rows."""
+    decoder = make_tiny_policy().model.backbone.decoder.to(device)
+    generator = torch.Generator().manual_seed(0)
+    (ph, pw), n_reg, dim = decoder.patch_size, decoder.registers.size(1), decoder.registers.size(-1)
+    frames, height, width = 6, 2, 3
+    cond = _randn(generator, 1, frames, height, width, dim).to(device)
+    noised = _randn(generator, 1, 192, frames, height, width).to(device)
+    timesteps = _randn(generator, 1, 2).to(device)
+    rows: list[int] = []
+    for modulator in decoder.core.modulators:
+        modulator.register_forward_hook(lambda module, args, out: rows.append(args[0].size(1)))
+    x_mods: list[praxis_layers.PatchRows] = []
+    core_forward = decoder.core.forward
+
+    def core(x, rope_idx, x_mod, *args, expand=False, **kwargs):
+        x_mods.append(x_mod)
+        return core_forward(x, rope_idx, x_mod.expand(x_mod.rows) if expand else x_mod, *args, **kwargs)
+
+    with torch.no_grad():
+        monkeypatch.setattr(decoder.core, "forward", core)
+        compact = decoder.forward_chunk_causal(noised, cond, timesteps)
+        assert rows == [n_reg + frames * height * width] * len(decoder.core.modulators)
+        monkeypatch.setattr(
+            decoder.core, "forward", lambda *args, **kwargs: core(*args, expand=True, **kwargs)
+        )
+        expanded = decoder.forward_chunk_causal(noised, cond, timesteps)
+    assert torch.equal(compact, expanded)
+    up = cond[:, :, :, None, :, None, :].expand(1, frames, height, ph, width, pw, dim).reshape(1, -1, dim)
+    full = torch.cat([torch.zeros(1, n_reg, dim, dtype=cond.dtype, device=device), up], dim=1)
+    assert torch.equal(x_mods[0].expand(x_mods[0].rows), full)
+
+
+def test_float8_experts_multiply_rows_and_banks_rounded_to_float8() -> None:
+    """`RoutedExperts.to_float8` keeps float8 banks with each output column's values next to each other and a scale
+    per expert and output column, whose largest magnitude is 448, and each grouped GEMM then multiplies rows rounded
+    the same way, per row."""
+    ffn = make_tiny_policy().model.backbone.encoder.core.blocks[1].ffn
+    generator = torch.Generator().manual_seed(0)
+    x = _randn(generator, 1, 90, 64)
+    banks = [ffn.routed.gate_up_weight.detach().clone(), ffn.routed.down_weight.detach().clone()]
+    with torch.no_grad():
+        unquantized = ffn(x)
+        ffn.routed.to_float8()
+        quantized = ffn(x)
+    gate_up, down = ffn.routed.banks()
+    for bank, weight in zip((gate_up, down), banks, strict=True):
+        assert bank.data.dtype == torch.float8_e4m3fn and bank.data.is_contiguous()
+        assert bank.data.shape == weight.transpose(1, 2).shape
+        assert torch.equal(
+            bank.data.float().abs().amax(dim=2), torch.full_like(bank.scale, praxis_layers.FLOAT8_MAX)
+        )
+        dequantized = bank.data.float().transpose(1, 2) * bank.scale[:, None]
+        assert (dequantized - weight.float()).norm() / weight.float().norm() < 0.05
+
+    def rounded(rows: torch.Tensor) -> torch.Tensor:
+        scale = rows.float().abs().amax(dim=1, keepdim=True) / praxis_layers.FLOAT8_MAX
+        return (rows.float() / scale).to(torch.float8_e4m3fn).float() * scale
+
+    rows = _randn(generator, 24, 64)
+    index = torch.randperm(24, generator=generator)[:20]
+    offsets = torch.tensor([5, 5, 12, 20] + [20] * (gate_up.data.shape[0] - 4), dtype=torch.int32)
+    expected = []
+    for e, (start, end) in enumerate(zip([0, *offsets[:-1].tolist()], offsets.tolist(), strict=True)):
+        hidden = rounded(rows[index[start:end]]) @ (gate_up.data[e].float().T * gate_up.scale[e])
+        gate, up = hidden.to(torch.bfloat16).chunk(2, dim=-1)
+        hidden = (torch.nn.functional.silu(gate) * up).float()
+        expected.append(rounded(hidden) @ (down.data[e].float().T * down.scale[e]))
+    out = praxis_layers._float8_experts(rows, index, gate_up, down, offsets)
+    torch.testing.assert_close(out, torch.cat(expected).to(torch.bfloat16), rtol=2**-7, atol=1e-6)
+    # The float8 experts ran, and moved the layer by about what float8 rounding does.
+    assert not torch.equal(quantized, unquantized)
+    assert (quantized - unquantized).float().norm() / unquantized.float().norm() < 0.1
+
+
+def test_nvfp4_codes_round_to_the_nearest_value_with_ties_to_even() -> None:
+    """FP4 e2m1 holds 0, 0.5, 1, 1.5, 2, 3, 4 and 6; a value halfway between two goes to the one with the even code,
+    as the original implementation's NVFP4 packing rounds."""
+    v = torch.tensor([0.25, 0.26, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 5.1, 6.0, -0.75, -0.0, -0.1])
+    codes = praxis_layers._e2m1_codes(v)
+    values = torch.tensor(praxis_layers._E2M1_VALUES)[codes.long()]
+    assert values.tolist() == [0.0, 0.5, 1.0, 1.0, 2.0, 2.0, 4.0, 4.0, 6.0, 6.0, -1.0, 0.0, 0.0]
+    assert codes[-2:].tolist() == [8, 8]
+
+
+def test_nvfp4_experts_round_banks_and_rows_as_the_original_nvfp4_inference() -> None:
+    """`RoutedExperts.to_nvfp4` keeps NVFP4 banks: FP4 codes, a float8 scale per 16 values along K and a float32
+    global scale per expert, its largest magnitude over 2688. Each grouped GEMM multiplies rows rounded the same way,
+    with a global scale per segment of rows, and the result is rescaled by both global scales."""
+    ffn = make_tiny_policy().model.backbone.encoder.core.blocks[1].ffn
+    generator = torch.Generator().manual_seed(0)
+    x = _randn(generator, 1, 90, 64)
+    banks = [ffn.routed.gate_up_weight.detach().clone(), ffn.routed.down_weight.detach().clone()]
+    with torch.no_grad():
+        unquantized = ffn(x)
+        ffn.routed.to_nvfp4()
+        quantized = ffn(x)
+    gate_up, down = ffn.routed.banks()
+    for bank, weight in zip((gate_up, down), banks, strict=True):
+        e, k, n = weight.shape
+        assert bank.codes.shape == (e, n, k // 8) and bank.codes.dtype == torch.int32
+        assert bank.scales.shape == (e, n, k // 16) and bank.scales.dtype == torch.float8_e4m3fn
+        largest = weight.abs().amax(dim=(1, 2)).to(torch.bfloat16).float()
+        assert torch.equal(bank.global_scale, largest * (1.0 / 2688.0))
+        dequantized = (
+            praxis_layers._nvfp4_dequantize(bank.codes, bank.scales) * bank.global_scale[:, None, None]
+        )
+        assert (dequantized.transpose(1, 2) - weight.float()).norm() / weight.float().norm() < 0.15
+
+    def rounded(rows: torch.Tensor) -> torch.Tensor:
+        # One global scale for all these rows: the largest magnitude over 2688 in bfloat16, then per block of 16.
+        g = rows.float().abs().amax().to(torch.bfloat16).float() * (1.0 / 2688.0)
+        blocks = rows.float().reshape(rows.shape[0], -1, 16)
+        scale = (blocks.abs().amax(dim=2, keepdim=True) * (1.0 / 6.0) / g).clamp(2.0**-6, 448.0)
+        scale = scale.to(torch.float8_e4m3fn).float()
+        values = torch.tensor(praxis_layers._E2M1_VALUES)
+        codes = praxis_layers._e2m1_codes((blocks * ((1.0 / g) / scale)).clamp(-6.0, 6.0))
+        return (values[codes.long()] * scale).reshape(rows.shape), g
+
+    rows = _randn(generator, 24, 64)
+    index = torch.randperm(24, generator=generator)[:20]
+    offsets = torch.tensor([5, 5, 12, 20] + [20] * (gate_up.codes.shape[0] - 4), dtype=torch.int32)
+    # One segment per expert.
+    expected = []
+    for e, (start, end) in enumerate(zip([0, *offsets[:-1].tolist()], offsets.tolist(), strict=True)):
+        if end == start:
+            continue
+        a, g = rounded(rows[index[start:end]])
+        w = praxis_layers._nvfp4_dequantize(gate_up.codes[e], gate_up.scales[e])
+        hidden = (a @ w.T).to(torch.bfloat16).float() * (g * gate_up.global_scale[e]).to(
+            torch.bfloat16
+        ).float()
+        gate, up = hidden.to(torch.bfloat16).chunk(2, dim=-1)
+        a, g = rounded(torch.nn.functional.silu(gate) * up)
+        w = praxis_layers._nvfp4_dequantize(down.codes[e], down.scales[e])
+        out = (a @ w.T).to(torch.bfloat16).float() * (g * down.global_scale[e]).to(torch.bfloat16).float()
+        expected.append(out.to(torch.bfloat16))
+    out = praxis_layers._nvfp4_experts(rows, index, offsets, gate_up, down, offsets)
+    torch.testing.assert_close(out, torch.cat(expected), rtol=2**-7, atol=1e-6)
+    # The NVFP4 experts ran, and moved the layer by about what 4-bit rounding does.
+    assert not torch.equal(quantized, unquantized)
+    assert (quantized - unquantized).float().norm() / unquantized.float().norm() < 0.3
+
+
+def test_nvfp4_experts_give_each_chunk_its_own_global_scales() -> None:
+    """The chunks that share the grouped GEMMs round their rows with their own global scales, so each chunk's sum has
+    the bits of the chunk run alone, as the original implementation's paired dispatch keeps them."""
+    ffn = make_tiny_policy().model.backbone.encoder.core.blocks[1].ffn
+    ffn.routed.to_nvfp4()
+    generator = torch.Generator().manual_seed(1)
+    # The second chunk's rows are 50 times larger, so a scale shared with them would wipe out the first chunk's.
+    x = torch.cat([_randn(generator, 30, 64), 50 * _randn(generator, 25, 64)])
+    top_idx = torch.randint(0, ffn.num_experts, (55, ffn.top_k), generator=generator)
+    top_idx[:, 1] = (top_idx[:, 0] + 1) % ffn.num_experts
+    gate = torch.rand(55, ffn.top_k, generator=generator).to(torch.bfloat16)
+    banks = ffn.routed.banks()
+    together = praxis_layers._routed_chunk_group(x, top_idx, gate, [30, 25], *banks, 2.5)
+    for chunk, (start, end) in zip(together, ((0, 30), (30, 55)), strict=True):
+        alone = praxis_layers._routed_chunk_group(
+            x[start:end], top_idx[start:end], gate[start:end], [end - start], *banks, 2.5
+        )
+        assert torch.equal(chunk, alone[0])
+
+
+def test_nvfp4_experts_run_their_bfloat16_steps_with_the_exports_kernels() -> None:
+    """An export gives the NVFP4 steps to its compiler as single operations (`set_nvfp4_kernels`): they get the bank
+    as it is stored, the hidden rows' global scales come from the largest magnitudes the gate|up step returns (any
+    groups of each row's columns), and float32 keeps the PyTorch sides."""
+    ffn = make_tiny_policy().model.backbone.encoder.core.blocks[1].ffn
+    ffn.routed.to_nvfp4()
+    gate_up, down = ffn.routed.banks()
+    generator = torch.Generator().manual_seed(0)
+    rows = _randn(generator, 24, 64)
+    index = torch.randperm(24, generator=generator)[:20]
+    offsets = torch.tensor([5, 5, 12, 20] + [20] * (gate_up.codes.shape[0] - 4), dtype=torch.int32)
+    segment_ends = torch.tensor(
+        [3, 5, 5, 9, 12, 20] + [20] * (2 * gate_up.codes.shape[0] - 6), dtype=torch.int32
+    )
+    calls = []
+
+    def gate_up_step(codes, scales, bank, offs, row_global):
+        calls.append(bank)
+        hidden, _ = praxis_layers._nvfp4_gate_up(codes, scales, bank, offs, row_global, torch.bfloat16)
+        # The largest magnitudes of two groups of columns per row, as a kernel's programs return them.
+        return hidden, hidden.abs().unflatten(1, (2, -1)).amax(dim=2)
+
+    def down_step(codes, scales, bank, offs, row_global):
+        calls.append(bank)
+        return praxis_layers._nvfp4_down(codes, scales, bank, offs, row_global, torch.bfloat16)
+
+    kernels = praxis_layers.Nvfp4Kernels(
+        praxis_layers._nvfp4_row_globals, praxis_layers._nvfp4_rows, gate_up_step, down_step
+    )
+    expected = {
+        dtype: praxis_layers._nvfp4_experts(rows.to(dtype), index, segment_ends, gate_up, down, offsets)
+        for dtype in (torch.bfloat16, torch.float32)
+    }
+    praxis_layers.set_nvfp4_kernels(kernels)
+    try:
+        for dtype in (torch.float32, torch.bfloat16):
+            out = praxis_layers._nvfp4_experts(rows.to(dtype), index, segment_ends, gate_up, down, offsets)
+            assert torch.equal(out, expected[dtype])
+    finally:
+        praxis_layers.set_nvfp4_kernels(None)
+    assert len(calls) == 2 and calls[0] is gate_up and calls[1] is down
+
+
+def test_float8_experts_run_their_bfloat16_grouped_gemms_with_the_exports_kernel() -> None:
+    """An export gives each bfloat16 grouped GEMM of the float8 experts to its compiler as one operation
+    (`set_float8_grouped_mm`): it gets the float8 bank as it is stored, and float32 keeps the PyTorch side."""
+    ffn = make_tiny_policy().model.backbone.encoder.core.blocks[1].ffn
+    ffn.routed.to_float8()
+    gate_up, down = ffn.routed.banks()
+    generator = torch.Generator().manual_seed(0)
+    rows = _randn(generator, 24, 64)
+    index = torch.randperm(24, generator=generator)[:20]
+    offsets = torch.tensor([5, 5, 12, 20] + [20] * (gate_up.data.shape[0] - 4), dtype=torch.int32)
+    banks = []
+
+    def grouped_mm(rows, rows_scale, data, scale, offsets):
+        banks.append(data)
+        return praxis_layers._float8_grouped_mm_pytorch(
+            rows, rows_scale, data, scale, offsets, torch.bfloat16
+        )
+
+    expected = {
+        dtype: praxis_layers._float8_experts(rows.to(dtype), index, gate_up, down, offsets)
+        for dtype in (torch.bfloat16, torch.float32)
+    }
+    praxis_layers.set_float8_grouped_mm(grouped_mm)
+    try:
+        for dtype in (torch.float32, torch.bfloat16):
+            out = praxis_layers._float8_experts(rows.to(dtype), index, gate_up, down, offsets)
+            assert torch.equal(out, expected[dtype])
+    finally:
+        praxis_layers.set_float8_grouped_mm(None)
+    assert len(banks) == 2 and banks[0] is gate_up.data and banks[1] is down.data
+
+
+def test_float8_experts_run_their_gather_gate_up_and_swiglu_with_the_exports_kernel() -> None:
+    """An export gives the gather of the float8 rows, the gate and up products and the SwiGLU to its compiler as one
+    operation (`set_float8_gate_up`): it gets each token's float8 row once, and float32 keeps the PyTorch side."""
+    ffn = make_tiny_policy().model.backbone.encoder.core.blocks[1].ffn
+    ffn.routed.to_float8()
+    gate_up, down = ffn.routed.banks()
+    generator = torch.Generator().manual_seed(0)
+    rows = _randn(generator, 24, 64)
+    index = torch.randperm(24, generator=generator)[:20]
+    offsets = torch.tensor([5, 5, 12, 20] + [20] * (gate_up.data.shape[0] - 4), dtype=torch.int32)
+    calls = []
+
+    def fused(tokens, tokens_scale, index, data, scale, offsets, silu=torch.nn.functional.silu):
+        calls.append((tuple(tokens.shape), data is gate_up.data))
+        out = praxis_layers._float8_grouped_mm_pytorch(
+            tokens[index], tokens_scale[index], data, scale, offsets, torch.bfloat16
+        )
+        gate, up = out.chunk(2, dim=-1)
+        return silu(gate) * up
+
+    expected = {
+        dtype: praxis_layers._float8_experts(rows.to(dtype), index, gate_up, down, offsets)
+        for dtype in (torch.bfloat16, torch.float32)
+    }
+    try:
+        praxis_layers.set_float8_gate_up(fused)
+        for dtype in (torch.float32, torch.bfloat16):
+            out = praxis_layers._float8_experts(rows.to(dtype), index, gate_up, down, offsets)
+            assert torch.equal(out, expected[dtype])
+        praxis_layers.set_float8_gate_up(lambda *args: fused(*args, silu=lambda gate: gate))
+        wrong = praxis_layers._float8_experts(rows.to(torch.bfloat16), index, gate_up, down, offsets)
+    finally:
+        praxis_layers.set_float8_gate_up(None)
+    assert not torch.equal(wrong, expected[torch.bfloat16])
+    # Only bfloat16 runs it, with each of the 24 tokens rounded once.
+    assert calls == [((24, 64), True), ((24, 64), True)]

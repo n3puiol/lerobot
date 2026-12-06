@@ -32,7 +32,9 @@ of the original implementation.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F  # noqa: N812
@@ -85,6 +87,9 @@ class CausalConv3d(nn.Conv3d):
         if cache is not None and pad[4] > 0:
             x = torch.cat([cache.to(x.device), x], dim=2)
             pad[4] -= cache.shape[2]
+        if torch.is_autocast_enabled(x.device.type):
+            # The convolution reads the autocast dtype anyway. Padding in it copies half the bytes of float32.
+            x = x.to(torch.get_autocast_dtype(x.device.type))
         return super().forward(F.pad(x, pad))
 
 
@@ -102,6 +107,39 @@ class RMSNorm(nn.Module):
         return F.normalize(x, dim=1) * self.scale * self.gamma + 0.0
 
 
+class AutoencoderKernels(NamedTuple):
+    """Other implementations of two steps of the autoencoder (LeRobot addition), see ``set_autoencoder_kernels``.
+
+    ``norm_silu(x, gamma)`` returns ``silu(RMSNorm(x))`` for the norm's ``gamma``, in the autocast dtype of the
+    convolution that reads it. ``avg_down(x, factor_t)`` returns ``AvgDown3D`` of ``x`` with 2x2 spatial patches,
+    ``factor_t`` time taps and as many output channels as ``factor_t`` times its input channels. Both take and
+    return ``(B, C, T, H, W)`` tensors.
+    """
+
+    norm_silu: Callable[[Tensor, Tensor], Tensor]
+    avg_down: Callable[[Tensor, int], Tensor]
+
+
+_KERNELS: AutoencoderKernels | None = None
+
+
+def set_autoencoder_kernels(kernels: AutoencoderKernels | None) -> None:
+    """Run the residual blocks' and the encoder head's norm and SiLU steps, and the encoder's patch averages, with
+    ``kernels`` (LeRobot addition).
+
+    An export uses it to give each such step to its compiler as one operation. None restores the PyTorch modules.
+    The modules read the module attribute at call time.
+    """
+    global _KERNELS
+    _KERNELS = kernels
+
+
+def _norm_silu(norm: RMSNorm, x: Tensor) -> Tensor:
+    if _KERNELS is not None:
+        return _KERNELS.norm_silu(x, norm.gamma)
+    return F.silu(norm(x))
+
+
 def _time_cache(x: Tensor, cache: Tensor | None) -> Tensor:
     """Return the last ``CACHE_T`` frames of ``x`` as the next causal context.
 
@@ -114,7 +152,10 @@ def _time_cache(x: Tensor, cache: Tensor | None) -> Tensor:
 
 
 class Caches:
-    """Per-convolution causal contexts for one streamed encode or decode."""
+    """Per-convolution causal contexts for one streamed encode or decode.
+
+    The encoder also takes None instead: it then encodes the whole clip in one pass.
+    """
 
     def __init__(self, n: int) -> None:
         self.items: list[Tensor | str | None] = [None] * n
@@ -126,7 +167,9 @@ class Caches:
         return i
 
 
-def _conv_with_cache(conv: CausalConv3d, x: Tensor, caches: Caches) -> Tensor:
+def _conv_with_cache(conv: CausalConv3d, x: Tensor, caches: Caches | None) -> Tensor:
+    if caches is None:
+        return conv(x)
     i = caches.next_index()
     old = caches.items[i]
     old_t = old if isinstance(old, Tensor) else None
@@ -150,10 +193,11 @@ class ResidualBlock(nn.Module):
         )
         self.shortcut: nn.Module = CausalConv3d(in_dim, out_dim, 1) if in_dim != out_dim else nn.Identity()
 
-    def forward(self, x: Tensor, caches: Caches) -> Tensor:
+    def forward(self, x: Tensor, caches: Caches | None) -> Tensor:
         h = self.shortcut(x)
-        for layer in self.residual:
-            x = _conv_with_cache(layer, x, caches) if isinstance(layer, CausalConv3d) else layer(x)
+        r = self.residual
+        x = _conv_with_cache(r[2], _norm_silu(r[0], x), caches)  # ty: ignore[invalid-argument-type]
+        x = _conv_with_cache(r[6], r[5](_norm_silu(r[3], x)), caches)  # ty: ignore[invalid-argument-type]
         return x + h
 
 
@@ -224,14 +268,26 @@ class Resample(nn.Module):
         x = torch.stack((x[:, 0], x[:, 1]), 3)
         return x.reshape(b, c, t * 2, h, w)
 
-    def forward(self, x: Tensor, caches: Caches) -> Tensor:
+    def forward(self, x: Tensor, caches: Caches | None) -> Tensor:
         if self.mode == "upsample3d":
+            assert caches is not None
             x = self._upsample_time(x, caches)
         b, c, t, h, w = x.shape
-        x = x.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w)
-        x = self.resample(x)
-        x = x.view(b, t, *x.shape[1:]).permute(0, 2, 1, 3, 4)
+        if caches is None and self.mode in ("downsample2d", "downsample3d"):
+            # In one pass, the frames' 2D convolution runs as one 3D convolution. A compiler then keeps the clip's
+            # layout, where folding the frames into the batch made TensorRT copy the clip before and after.
+            conv = self.resample[1]
+            x = F.conv3d(F.pad(x, (0, 1, 0, 1)), conv.weight.unsqueeze(2), conv.bias, (1, *conv.stride))
+        else:
+            x = x.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w)
+            x = self.resample(x)
+            x = x.view(b, t, *x.shape[1:]).permute(0, 2, 1, 3, 4)
         if self.mode == "downsample3d":
+            if caches is None:
+                # Streamed, the first chunk's frame passes as is, and each later chunk convolves the last frame of
+                # the chunk before with its own. Over the whole clip, that is the first frame and then the strided
+                # convolution of all frames.
+                return torch.cat([x[:, :, :1], self.time_conv(x)], 2) if x.shape[2] > 1 else x
             i = caches.next_index()
             old = caches.items[i]
             if old is None:
@@ -260,6 +316,8 @@ class AvgDown3D(nn.Module):
         ft, fs = self.factor_t, self.factor_s
         pad_t = (ft - x.shape[2] % ft) % ft
         x = F.pad(x, (0, 0, 0, 0, pad_t, 0))
+        if _KERNELS is not None and fs == 2 and self.out_dim == self.in_dim * ft:
+            return _KERNELS.avg_down(x, ft)
         b, c, t, h, w = x.shape
         x = x.view(b, c, t // ft, ft, h // fs, fs, w // fs, fs)
         x = x.permute(0, 1, 3, 5, 7, 2, 4, 6).contiguous()
@@ -302,7 +360,7 @@ class DownBlock(nn.Module):
             layers.append(Resample(out_dim, "downsample3d" if down_t else "downsample2d"))
         self.downsamples = nn.Sequential(*layers)
 
-    def forward(self, x: Tensor, caches: Caches) -> Tensor:
+    def forward(self, x: Tensor, caches: Caches | None) -> Tensor:
         x_copy = x.clone()
         for module in self.downsamples:
             x = module(x, caches)
@@ -361,13 +419,13 @@ class Encoder(nn.Module):
             CausalConv3d(out_dim, z_dim, 3, padding=1),
         )
 
-    def forward(self, x: Tensor, caches: Caches) -> Tensor:
+    def forward(self, x: Tensor, caches: Caches | None) -> Tensor:
         x = _conv_with_cache(self.conv1, x, caches)
         for layer in self.downsamples:
             x = layer(x, caches)
         for layer in self.middle:
             x = layer(x, caches) if isinstance(layer, ResidualBlock) else layer(x)
-        x = self.head[1](self.head[0](x))
+        x = _norm_silu(self.head[0], x)  # ty: ignore[invalid-argument-type]
         return _conv_with_cache(self.head[2], x, caches)
 
 
@@ -831,25 +889,33 @@ class Autoencoder(nn.Module):
         return StreamEncode(self._fused_encoder())
 
     @torch.no_grad()
-    def encode_eager(self, frames: Tensor) -> Tensor:
-        """Encode with plain PyTorch ops. Not bitwise equal to ``encode``."""
+    def encode_eager(self, frames: Tensor, streamed: bool = True) -> Tensor:
+        """Encode with plain PyTorch ops. Not bitwise equal to ``encode``.
+
+        ``streamed=False`` encodes the whole clip in one pass instead of chunk by chunk. The encoder is causal, so
+        the math is the same. Only the rounding differs, by about one bfloat16 step of the latent. A compiler then
+        gets one large graph without the copies that carry each chunk's causal context to the next.
+        """
         x = patchify(self._to_unit(frames))
-        caches = Caches(count_causal_convs(self.encoder))
         n = 1 + (x.shape[2] - 1) // 4
         dev_type = x.device.type
-        outs = []
         with (
             torch.autocast(dev_type, dtype=torch.bfloat16, enabled=dev_type != "cpu"),
             _Float32Convs() if dev_type == "cpu" else torch.autocast(dev_type, dtype=torch.float16),
         ):
             mean, inv_std = self.scale
-            for i in range(n):
-                caches.index = 0
-                sl = x[:, :, :1] if i == 0 else x[:, :, 1 + 4 * (i - 1) : 1 + 4 * i]
-                mu = self.conv1(self.encoder(sl, caches)).chunk(2, dim=1)[0]
-                mu = (mu - mean.view(1, Z_DIM, 1, 1, 1)) * inv_std.view(1, Z_DIM, 1, 1, 1)
-                outs.append(mu)
-            return to_policy_latent(torch.cat(outs, dim=2).to(torch.bfloat16))
+            if streamed:
+                caches = Caches(count_causal_convs(self.encoder))
+                outs = []
+                for i in range(n):
+                    caches.index = 0
+                    sl = x[:, :, :1] if i == 0 else x[:, :, 1 + 4 * (i - 1) : 1 + 4 * i]
+                    outs.append(self.conv1(self.encoder(sl, caches)).chunk(2, dim=1)[0])
+            else:
+                outs = [self.conv1(self.encoder(x[:, :, : 1 + 4 * (n - 1)], None)).chunk(2, dim=1)[0]]
+            mu = torch.cat(outs, dim=2)
+            mu = (mu - mean.view(1, Z_DIM, 1, 1, 1)) * inv_std.view(1, Z_DIM, 1, 1, 1)
+            return to_policy_latent(mu.to(torch.bfloat16))
 
     @torch.no_grad()
     def decode(self, latent: Tensor) -> Tensor:

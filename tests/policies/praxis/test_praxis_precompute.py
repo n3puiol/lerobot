@@ -41,11 +41,17 @@ class BufferingEncode:
         return self.vae.encode(torch.cat(self.frames, dim=2))
 
 
-@pytest.mark.parametrize("context_chunks,action_guidance", [(1, 1.0), (2, 3.0)])
-def test_precompute_matches_queued_actions(context_chunks, action_guidance) -> None:
+@pytest.mark.parametrize(
+    "context_chunks,action_guidance,action_steps",
+    [(1, 1.0, None), (2, 3.0, None), (2, 3.0, 5)],
+)
+def test_precompute_matches_queued_actions(context_chunks, action_guidance, action_steps) -> None:
     image_shape = (3, *TILE)
     policy = make_tiny_policy(
-        image_shape=image_shape, max_context_chunks=context_chunks, cfg_scale=action_guidance
+        image_shape=image_shape,
+        max_context_chunks=context_chunks,
+        cfg_scale=action_guidance,
+        action_steps=action_steps,
     )
     observations = [fake_observation(tick, image_shape=image_shape) for tick in range(70)]
     expected = [policy.select_action(obs) for obs in observations]
