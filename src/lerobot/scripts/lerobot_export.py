@@ -54,7 +54,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, cast
 
-from lerobot.bundle import Bundle, BundleManifest
+from lerobot.bundle import CONSTANTS, Bundle, BundleManifest
 from lerobot.utils import init_logging
 from lerobot.utils.import_utils import PLUGIN_DISCOVERY_SUFFIX, parse_plugin_args
 
@@ -119,6 +119,9 @@ def export(args: Sequence[str]) -> None:
                         "plugins": plugins,
                         "log_level": traced["log_level"],
                     }
+                    if weights := traced["weights"].get(name):
+                        check["weights"] = weights
+                        check["constants"] = str(folder / CONSTANTS)
                     with _step(f"[{step}/{steps}] Checking the compiled {name} on its own inputs"):
                         _run_step(work, f"check-{name}", check)
             shutil.rmtree(traced["traced"])

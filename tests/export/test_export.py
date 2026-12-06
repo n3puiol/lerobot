@@ -30,13 +30,15 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import draccus
 import numpy as np
 import pytest
 import torch
 from safetensors.numpy import load_file, save_file
+from torch.export.graph_signature import InputKind
 
 from lerobot.bundle.engine import BundleEngine
-from lerobot.bundle.manifest import NOISE, POLICY_CONFIG, TEST_CASE, Bundle, ProgramRun
+from lerobot.bundle.manifest import CONSTANTS, NOISE, POLICY_CONFIG, TEST_CASE, Bundle, ProgramRun
 from lerobot.configs import PreTrainedConfig, parser
 from lerobot.export import worker
 from lerobot.export.configs import ExportBackendConfig, ExportConfig
@@ -46,6 +48,8 @@ from lerobot.export.recipe import (
     FLOAT32_TOLERANCE,
     TF32_TOLERANCE_DIVISOR,
     ExportRecipe,
+    Part,
+    ProgramCheck,
 )
 from lerobot.inference.sync import SyncInferenceEngine
 from lerobot.policies import make_pre_post_processors
@@ -175,6 +179,370 @@ def test_a_part_checked_on_its_own_refuses_a_program_that_computes_something_els
             run_export(*args)
         assert "computes something else than PyTorch on its own inputs" in capfd.readouterr().err
         assert list(tmp_path.iterdir()) == []
+
+
+def test_safetensors_written_one_value_at_a_time_read_back_as_written(tmp_path):
+    from safetensors import safe_open
+    from safetensors.torch import load_file as load_tensors
+
+    from lerobot.export.recipe import write_safetensors
+
+    values = {
+        "bf16": torch.tensor([[1.5, -2.0], [3e-3, 7.0]], dtype=torch.bfloat16).T,
+        "flags": torch.tensor([True, False, True]),
+        "scalar": np.array(3, np.int64),
+        "strided": np.arange(12, dtype=np.float32).reshape(3, 4)[:, ::2],
+        "empty": torch.zeros(0, 4),
+        "fp8": torch.tensor([0.5, -1.0]).to(torch.float8_e4m3fn),
+    }
+    write_safetensors(tmp_path / "v.safetensors", values, {"floor": "[1]"})
+    read = load_tensors(tmp_path / "v.safetensors")
+    for name, value in values.items():
+        expected = torch.from_numpy(value) if isinstance(value, np.ndarray) else value
+        assert read[name].dtype == expected.dtype, name
+        bits = expected.contiguous().reshape(-1).view(torch.uint8)
+        assert torch.equal(read[name].reshape(-1).view(torch.uint8), bits), name
+    with safe_open(tmp_path / "v.safetensors", framework="pt") as file:
+        assert file.metadata() == {"floor": "[1]"}
+
+
+def test_export_passes_the_weights_as_inputs_from_the_bundles_constants(checkpoint, tmp_path):
+    run_export(
+        f"--policy.path={checkpoint}", f"--output_dir={tmp_path / 'bundle'}", "--weights_as_inputs=true"
+    )
+    bundle = Bundle.read(tmp_path / "bundle")
+    constants = load_file(bundle.path / CONSTANTS)
+    (run,) = bundle.manifest.runs
+    weights = [name for name in run.inputs if name in constants]
+    assert weights and all(name.startswith(f"{run.program}.") for name in weights)
+    policy = ACTPolicy.from_pretrained(checkpoint)
+    # The weights are the parameters and the persistent buffers, such as ACT's positional embedding.
+    assert sum(constants[name].size for name in weights) == sum(
+        t.numel() for t in policy.state_dict().values()
+    )
+    program = torch.export.load(bundle.path / bundle.manifest.programs[run.program].file)
+    assert not program.graph_signature.parameters
+    assert_plays_like_pytorch(checkpoint, bundle, IMAGE)
+
+
+def test_a_part_without_parameters_takes_no_weights_as_inputs(checkpoint, tmp_path, monkeypatch):
+    """A part whose module registers no parameters, such as a step that only moves tensors, exports as it is."""
+    load = ExportRecipe.load.__func__
+
+    class Unregistered(torch.nn.Module):
+        def __init__(self, module):
+            super().__init__()
+            self.wrapped = (module,)
+
+        def forward(self, *inputs):
+            return self.wrapped[0](*inputs)
+
+    def load_without_parameters(cls, cfg):
+        recipe = load(cls, cfg)
+        parts = recipe.parts
+        recipe.parts = lambda: (replace(part, module=Unregistered(part.module)) for part in parts())
+        return recipe
+
+    monkeypatch.setattr(ExportRecipe, "load", classmethod(load_without_parameters))
+    run_export_in_this_process(
+        monkeypatch,
+        f"--policy.path={checkpoint}",
+        f"--output_dir={tmp_path / 'b'}",
+        "--weights_as_inputs=true",
+    )
+    (run,) = Bundle.read(tmp_path / "b").manifest.runs
+    assert not any(name.startswith(f"{run.program}.") for name in run.inputs)
+
+
+def choose_weight_inputs(monkeypatch) -> list[tuple[str, list[str]]]:
+    """Make each part take the weights of its first module that holds parameters itself as inputs, a few of its
+    weights; each module chosen, with the names of its weights."""
+    load, chosen = ExportRecipe.load.__func__, []
+
+    def load_choosing_weights(cls, cfg):
+        recipe = load(cls, cfg)
+        parts = recipe.parts
+
+        def choosing():
+            for part in parts():
+                name, module = next(
+                    (name, module)
+                    for name, module in part.module.named_modules()
+                    if name and next(module.parameters(recurse=False), None) is not None
+                )
+                chosen.append((name, [f"{name}.{weight}" for weight in module.state_dict()]))
+                yield replace(part, input_weight_modules=(name,))
+
+        recipe.parts = choosing
+        return recipe
+
+    monkeypatch.setattr(ExportRecipe, "load", classmethod(load_choosing_weights))
+    return chosen
+
+
+@pytest.mark.parametrize("weights_as_inputs", [False, True])
+def test_a_part_takes_the_weights_its_recipe_chooses_as_inputs(
+    checkpoint, tmp_path, monkeypatch, weights_as_inputs
+):
+    """With or without --weights_as_inputs. A recipe chooses them for weights several programs share, which the
+    bundle then holds once."""
+    chosen = choose_weight_inputs(monkeypatch)
+    run_export_in_this_process(
+        monkeypatch,
+        f"--policy.path={checkpoint}",
+        f"--output_dir={tmp_path / 'b'}",
+        f"--weights_as_inputs={str(weights_as_inputs).lower()}",
+    )
+    bundle = Bundle.read(tmp_path / "b")
+    (run,) = bundle.manifest.runs
+    weights = [name for name in run.inputs if name.startswith(f"{run.program}.")]
+    ((_, chosen_weights),) = chosen
+    assert sorted(weights) == sorted(f"{run.program}.{name}" for name in chosen_weights)
+    assert_plays_like_pytorch(checkpoint, bundle, IMAGE)
+
+
+def test_a_part_taking_its_weights_as_inputs_is_checked_with_them():
+    linear = torch.nn.Linear(3, 2)
+    x = torch.randn(4, 3)
+    check = ProgramCheck.measure(linear, (x,), with_float32=False)
+    part, weights = worker._weights_as_inputs(Part("model", linear, (x,), ["x"], ["y"], check), "cpu")
+    assert part.inputs == ["x", "model.weight", "model.bias"] and list(weights) == part.inputs[1:]
+    assert part.check is check
+    assert torch.equal(part.module(*part.check.inputs, *weights.values()), linear(x))
+    assert torch.equal(part.module(*part.example_inputs), linear(x))
+
+
+def test_parts_holding_the_same_module_take_its_weights_under_one_name():
+    """The bundle then stores and uploads the weights of a module two programs run once."""
+    linear, names = torch.nn.Linear(3, 2), {}
+    x = torch.randn(4, 3)
+    first, first_weights = worker._weights_as_inputs(Part("first", linear, (x,), ["x"], ["y"]), "cpu", names)
+    second, second_weights = worker._weights_as_inputs(
+        Part("second", torch.nn.Sequential(linear, torch.nn.ReLU()), (x,), ["x"], ["z"]), "cpu", names
+    )
+    assert second.inputs == first.inputs == ["x", "first.weight", "first.bias"]
+    assert list(second_weights) == list(first_weights)
+    assert torch.equal(second.module(*second.example_inputs), linear(x).relu())
+
+
+def test_a_weight_two_parts_tie_keeps_one_name_until_it_is_converted():
+    """A weight converted in between gets its own name, else its new values would replace the ones the first
+    program reads in the old dtype."""
+    linear, tied, names = torch.nn.Linear(3, 2), torch.nn.Linear(3, 2), {}
+    tied.weight = linear.weight
+    x = torch.randn(4, 3)
+    _, first_weights = worker._weights_as_inputs(Part("first", linear, (x,), ["x"], ["y"]), "cpu", names)
+    second, _ = worker._weights_as_inputs(Part("second", tied, (x,), ["x"], ["y"]), "cpu", names)
+    assert second.inputs == ["x", "first.weight", "second.bias"]
+    linear.double()
+    third, third_weights = worker._weights_as_inputs(
+        Part("third", linear, (x.double(),), ["x"], ["y"]), "cpu", names
+    )
+    assert third.inputs == ["x", "third.weight", "third.bias"]
+    assert first_weights["first.weight"].dtype == torch.float32
+    assert third_weights["third.weight"].dtype == torch.float64
+
+
+def test_a_part_that_takes_its_weights_holds_no_buffer_that_is_not_a_weight():
+    """An unread non-persistent buffer would otherwise go into the program."""
+    model, x = torch.nn.Linear(3, 2), torch.randn(4, 3)
+    model.register_buffer("table", torch.zeros(8), persistent=False)
+    part, weights = worker._weights_as_inputs(Part("model", model, (x,), ["x"], ["y"]), "cpu")
+    assert list(weights) == ["model.weight", "model.bias"] and dict(part.module.named_buffers()) == {}
+    assert torch.equal(part.module(*part.example_inputs), model(x))
+
+
+def test_a_part_takes_only_the_weights_of_its_input_weight_modules_as_inputs():
+    model, x = torch.nn.Sequential(torch.nn.Linear(3, 3), torch.nn.Linear(3, 2)), torch.randn(4, 3)
+    part, weights = worker._weights_as_inputs(
+        Part("model", model, (x,), ["x"], ["y"], input_weight_modules=("1",)), "cpu"
+    )
+    assert part.inputs == ["x", "model.1.weight", "model.1.bias"] and list(weights) == part.inputs[1:]
+    assert torch.equal(part.module(*part.example_inputs), model(x))
+    kept, none = worker._weights_as_inputs(
+        Part("model", model, (x,), ["x"], ["y"], input_weight_modules=()), "cpu"
+    )
+    assert kept.inputs == ["x"] and none == {}
+    for missing in ("2", ""):
+        with pytest.raises(ValueError, match="has no submodules"):
+            worker._weights_as_inputs(
+                Part("model", model, (x,), ["x"], ["y"], input_weight_modules=(missing,)), "cpu"
+            )
+
+
+def test_a_part_takes_the_tied_and_aliased_weights_of_its_input_weight_modules():
+    """named_parameters lists a tied weight, or the weights of a module held twice, once, under the first name."""
+
+    class Tied(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.a, self.b = torch.nn.Linear(3, 3), torch.nn.Linear(3, 3)
+            self.b.weight = self.a.weight
+            self.alias = self.a
+
+        def forward(self, x):
+            return self.b(self.a(x))
+
+    model, x = Tied(), torch.randn(4, 3)
+    for module in ("b", "alias"):
+        part, weights = worker._weights_as_inputs(
+            Part("model", model, (x,), ["x"], ["y"], input_weight_modules=(module,)), "cpu"
+        )
+        assert part.inputs == ["x", f"model.{module}.weight", f"model.{module}.bias"]
+        assert torch.equal(part.module(*part.example_inputs), model(x))
+    part, _ = worker._weights_as_inputs(
+        Part("model", model, (x,), ["x"], ["y"], input_weight_modules=("a", "alias")), "cpu"
+    )
+    assert part.inputs == ["x", "model.a.weight", "model.a.bias"]
+
+
+def test_the_check_step_reads_a_parts_weights_from_the_bundles_constants(tmp_path, monkeypatch):
+    from lerobot.export.recipe import write_safetensors
+
+    x, weight = torch.randn(2, 3), torch.randn(4, 3, dtype=torch.bfloat16)
+    ProgramCheck((x,), (torch.zeros(2, 4),), [(1.0, 1.0)]).save(tmp_path / "model.check.safetensors")
+    write_safetensors(tmp_path / "constants.safetensors", {"model.weight": weight.view(torch.uint16)})
+    given = []
+    monkeypatch.setattr(
+        TorchTestBackend, "run", lambda self, path, data, inputs: given.append(inputs) or (torch.zeros(2, 4),)
+    )
+    worker.check_step(
+        {
+            "plugins": [],
+            "backend": {"type": "torch_test", **draccus.encode(TorchTestBackend())},
+            "path": str(tmp_path / "model.pt2"),
+            "check": str(tmp_path / "model.check.safetensors"),
+            "data": None,
+            "weights": [["model.weight", "bfloat16"]],
+            "constants": str(tmp_path / "constants.safetensors"),
+        }
+    )
+    ((given_x, given_weight),) = given
+    assert torch.equal(given_x, x) and torch.equal(given_weight, weight)
+
+
+def test_a_part_holds_each_weight_it_does_not_take_as_an_input_once():
+    """Read from the module the part hides, such a weight would be one constant of the program for every read."""
+
+    class Twice(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.kept, self.taken = torch.nn.Linear(3, 3), torch.nn.Linear(3, 2)
+
+        def forward(self, x):
+            return self.taken(self.kept(self.kept(x)))
+
+    model, x = Twice(), torch.randn(4, 3)
+    part, _ = worker._weights_as_inputs(
+        Part("model", model, (x,), ["x"], ["y"], input_weight_modules=("taken",)), "cpu"
+    )
+    program = torch.export.export(part.module, part.example_inputs, strict=False)
+    held = [spec for spec in program.graph_signature.input_specs if spec.kind != InputKind.USER_INPUT]
+    assert len(held) == 2
+    assert torch.equal(program.module()(*part.example_inputs), model(x))
+
+
+def test_a_later_part_takes_an_aliased_modules_weights_under_the_names_a_traced_part_gave_them():
+    """Tracing a part leaves the policy's weights as they are, not as the values it traced."""
+
+    class Aliased(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.a = torch.nn.Linear(3, 3)
+            self.alias = self.a
+
+        def forward(self, x):
+            return self.a(x)
+
+    model, x, names = Aliased(), torch.randn(4, 3), {}
+    first, first_weights = worker._weights_as_inputs(
+        Part("first", model, (x,), ["x"], ["y"], input_weight_modules=("alias",)), "cpu", names
+    )
+    torch.export.export(first.module, first.example_inputs, strict=False)
+    later, later_weights = worker._weights_as_inputs(
+        Part("later", torch.nn.Sequential(model.a), (x,), ["x"], ["z"]), "cpu", names
+    )
+    assert later.inputs == first.inputs == ["x", "first.alias.weight", "first.alias.bias"]
+    assert list(later_weights) == list(first_weights)
+    assert torch.equal(later.module(*later.example_inputs), model(x))
+
+
+def test_a_traced_program_is_saved_without_its_weights_values():
+    x, weight = torch.randn(2, 3), torch.randn(4, 3)
+    (kept, zeros), kwargs = worker._without_weight_values(((x, weight), {}), 1)
+    assert kept is x and kwargs == {}
+    assert zeros.shape == weight.shape and zeros.dtype == weight.dtype
+    assert zeros.untyped_storage().nbytes() == weight.element_size() and not zeros.any()
+
+
+def test_bfloat16_weights_are_refused_as_inputs_off_cuda():
+    linear = torch.nn.Linear(3, 2).to(torch.bfloat16)
+    part = Part("model", linear, (torch.randn(4, 3, dtype=torch.bfloat16),), ["x"], ["y"])
+    with pytest.raises(ValueError, match="only a bundle on CUDA can take as inputs"):
+        worker._weights_as_inputs(part, "cpu")
+
+
+def test_a_float8_bank_and_its_scale_are_weights_too():
+    """A recipe that quantizes its parameters keeps them in buffers, such as a float8 bank and its scale."""
+
+    class Bank(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("bank", torch.randn(3, 2).to(torch.float8_e4m3fn))
+            self.register_buffer("scale", torch.rand(2))
+            self.register_buffer("cache", torch.ones(2), persistent=False)
+
+        def forward(self, x):
+            return x @ self.bank.float() * self.scale * self.cache
+
+    bank, x = Bank(), torch.randn(4, 3)
+    part, weights = worker._weights_as_inputs(Part("model", bank, (x,), ["x"], ["y"]), "cuda")
+    assert part.inputs == ["x", "model.bank", "model.scale"]
+    assert weights["model.bank"].dtype == torch.uint8
+    assert torch.equal(weights["model.bank"].view(torch.float8_e4m3fn).float(), bank.bank.float())
+    assert torch.equal(part.module(*part.example_inputs), bank(x))
+
+
+def test_float8_weights_are_refused_as_inputs_off_cuda():
+    linear = torch.nn.Linear(3, 2)
+    linear.register_buffer("bank", torch.zeros(2).to(torch.float8_e4m3fn))
+    with pytest.raises(ValueError, match="only a bundle on CUDA"):
+        worker._weights_as_inputs(Part("model", linear, (torch.randn(4, 3),), ["x"], ["y"]), "cpu")
+
+
+@pytest.mark.parametrize(
+    ("chosen", "refusal"),
+    [
+        (False, "--weights_as_inputs cannot be combined with --quantize=fp8"),
+        (
+            True,
+            "takes weights as inputs, as its recipe chooses, which cannot be combined with --quantize=fp8",
+        ),
+    ],
+    ids=["weights_as_inputs", "recipe_choice"],
+)
+def test_export_refuses_weights_as_inputs_with_a_backends_quantization(
+    checkpoint, tmp_path, monkeypatch, chosen, refusal
+):
+    monkeypatch.setattr(TorchTestBackend, "quantizations", ("fp8",))
+    if chosen:
+        choose_weight_inputs(monkeypatch)
+    with pytest.raises(ValueError, match=refusal):
+        run_export_in_this_process(
+            monkeypatch,
+            f"--policy.path={checkpoint}",
+            f"--output_dir={tmp_path / 'b'}",
+            "--quantize=fp8",
+            "--tolerance=1",
+            f"--weights_as_inputs={str(not chosen).lower()}",
+        )
+
+
+def test_a_bfloat16_weight_is_kept_as_its_bits():
+    weight = torch.tensor([1.0, -2.5, 3e-3], dtype=torch.bfloat16)
+    bits = worker._stored(weight).numpy()
+    assert bits.dtype == np.uint16
+    assert torch.equal(torch.from_numpy(bits).view(torch.bfloat16), weight)
 
 
 def test_a_backend_that_cannot_run_its_programs_says_so():

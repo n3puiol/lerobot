@@ -203,6 +203,12 @@ class ExportConfig:
     # policy's export recipe applies itself.
     # The bundle is still checked against the unquantized policy, so `tolerance` must then be given.
     quantize: str | None = None
+    # Pass each program its weights as inputs, which the bundle uploads once where its programs read them, rather
+    # than build them into the program. The compiler then builds a program without a copy of its weights, which
+    # lowers the memory the export needs. Not with a `quantize` mode of the backend, which keeps the weights in
+    # modules of its own. A recipe can choose a program's weight inputs itself, whatever this option says, such as
+    # weights several programs share.
+    weights_as_inputs: bool = False
     # INFO logs each step of the export and how long it took; DEBUG adds the logs of torch.export, ExecuTorch and
     # the backend's compiler.
     log_level: Literal["INFO", "DEBUG"] = "INFO"

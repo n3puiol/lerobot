@@ -47,14 +47,14 @@ from lerobot.bundle import (
 from lerobot.configs import PreTrainedConfig
 from lerobot.utils.constants import ACTION
 
-from .recipe import ActionTokenData, TaskTokenData, TestCase
+from .recipe import ActionTokenData, TaskTokenData, TestCase, write_safetensors
 
 
 def write_bundle(
     bundle: Bundle,
     test_case: TestCase,
     config: PreTrainedConfig,
-    constants: dict[str, np.ndarray] | None = None,
+    constants: dict[str, np.ndarray | torch.Tensor] | None = None,
     task_tokens: TaskTokenData | None = None,
     action_tokens: ActionTokenData | None = None,
 ) -> None:
@@ -67,8 +67,9 @@ def write_bundle(
             The frame, noise and actions the programs must reproduce.
         config (`PreTrainedConfig`):
             The policy config, naming the frame the programs take.
-        constants (`dict[str, np.ndarray]`, *optional*):
-            Named arrays the programs read, written to `constants.safetensors` when there are any.
+        constants (`dict[str, np.ndarray | torch.Tensor]`, *optional*):
+            Named arrays the programs read, written to `constants.safetensors` when there are any, one at a time,
+            each copied to the host only as it is written.
         task_tokens (`TaskTokenData`, *optional*):
             The tokenizer, embedding table and known tasks, written to the bundle's task token files.
         action_tokens (`ActionTokenData`, *optional*):
@@ -90,9 +91,7 @@ def write_bundle(
         save({name: np.require(value, requirements="C") for name, value in case.items()})
     )
     if constants:
-        (folder / CONSTANTS).write_bytes(
-            save({name: np.require(value, requirements="C") for name, value in constants.items()})
-        )
+        write_safetensors(folder / CONSTANTS, constants)
     if task_tokens is not None:
         shutil.copyfile(task_tokens.tokenizer, folder / TOKENIZER)
         # Written from the table without a serialized copy in memory, which for a large vocabulary is a GiB
