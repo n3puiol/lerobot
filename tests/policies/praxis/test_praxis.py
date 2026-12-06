@@ -1061,6 +1061,51 @@ def test_a_padded_text_with_its_length_gives_the_encoder_outputs_of_the_unpadded
             torch.testing.assert_close(kept, tap)
 
 
+def test_a_padded_text_with_its_length_gives_the_action_velocity_of_the_unpadded_text() -> None:
+    """The expert's cross attention hides the padded text rows too, so it plays the unpadded text's velocity."""
+    model = make_tiny_policy(seed=8, dtype=torch.float32).model
+    expert = model.action_expert
+    assert expert.attention == "sdpa"
+    generator = torch.Generator().manual_seed(1)
+    inputs = _encoder_inputs(generator)
+    frames = inputs["noised"].shape[2]
+    text = torch.randn(1, 2, TEXT_DIM, generator=generator)
+    padded = torch.cat([text, torch.randn(1, 4, TEXT_DIM, generator=generator)], dim=1)
+    actions = torch.randn(1, frames, expert.action_patch_dim, generator=generator)
+    proprio = torch.randn(1, 1, expert.embed_proprio.in_features, generator=generator)
+    saved = praxis_layers.flex_attention_mode()
+    velocities = []
+    try:
+        praxis_layers.set_flex_attention_mode("split")
+        with torch.no_grad():
+            for texts, lengths in (([text], None), ([padded], [torch.tensor([2])])):
+                _, taps = model.backbone.encoder.forward_chunk_causal_pair(
+                    texts, **inputs, text_lengths=lengths
+                )[0]
+                velocities.append(
+                    run_expert_on_taps_k(
+                        expert,
+                        taps.taps,
+                        taps.embeddings,
+                        taps.rope_ids,
+                        global_spans=taps.global_spans,
+                        noised_span=taps.noised_span,
+                        clean_span=taps.clean_span,
+                        n_chunks=1,
+                        frames_per_chunk=taps.frames_per_chunk,
+                        tokens_per_frame=taps.tokens_per_frame,
+                        noised_actions=actions,
+                        action_t_per_chunk=torch.full((1, 1), 0.4),
+                        proprio_per_chunk=proprio,
+                        first_chunk=1,
+                        text_bias=taps.text_bias,
+                    )
+                )
+    finally:
+        praxis_layers.set_flex_attention_mode(saved)
+    torch.testing.assert_close(velocities[1], velocities[0])
+
+
 DEVICES = [
     "cpu",
     pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")),

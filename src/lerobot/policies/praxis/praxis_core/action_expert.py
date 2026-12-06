@@ -56,6 +56,7 @@ encoder forward.
 
 import math
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from typing import cast
 
 import torch
@@ -448,17 +449,19 @@ def _attention_by_key_ranges(
 
     The cross mask's runs alternate between the chunks, so the rows that read the same keys are gathered
     into one SDPA. Masked keys add nothing to the softmax: this is the masked attention in another
-    reduction order.
+    reduction order. Keys that hold some of ``AttentionBlocks.key_bias`` take it as an additive mask.
     """
     groups: dict[KeyRanges, list[tuple[int, int]]] = {}
     for start, end, ranges in blocks.runs:
         groups.setdefault(ranges, []).append((start, end))
     pieces: dict[int, torch.Tensor] = {}
     for ranges, rows in groups.items():
+        bias = blocks.bias_of(ranges)
         out = F.scaled_dot_product_attention(
             torch.cat([q[:, :, start:end] for start, end in rows], dim=2),
             _key_slices(k, ranges),
             _key_slices(v, ranges),
+            attn_mask=None if bias is None else bias.view(1, 1, 1, -1),
         )
         sizes = [end - start for start, end in rows]
         for (start, _), piece in zip(rows, out.split(sizes, dim=2), strict=True):
@@ -844,6 +847,7 @@ class ActionExpert(nn.Module):
         tokens_per_frame: int,
         window_size: int,
         first_chunk: int = 0,
+        key_bias: tuple[int, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Predict the action velocity ``(1, T, action_patch_dim)``.
 
@@ -869,6 +873,10 @@ class ActionExpert(nn.Module):
             first_chunk: the window's chunk of the first noised chunk, whose
                 ``future_chunk_embed`` row the chunk reads, when the noised
                 chunks before it are left out (LeRobot addition).
+            key_bias: ``(start, bias)``, an additive bias over the cross
+                attention's keys from ``start``, such as the ``-inf`` of a
+                padded text's rows (LeRobot addition). It needs the split
+                flex attention.
         """
         rope = self.rope_table
         if len(trunk_features) != self.num_cross_layers:
@@ -937,6 +945,10 @@ class ActionExpert(nn.Module):
             )
             if blocks is not None:
                 cross_mask = blocks
+        if key_bias is not None:
+            if not isinstance(cross_mask, AttentionBlocks):
+                raise ValueError("A padded text needs the split flex attention (set_flex_attention_mode).")
+            cross_mask = replace(cross_mask, key_bias=key_bias)
 
         kv_ids = kv_rope_ids.to(device).long()
         expected_kv = num_global + (num_clean_frames + num_noised_frames) * (tokens_per_frame)
@@ -1014,6 +1026,7 @@ def run_expert_on_taps_k(
     action_t_per_chunk: torch.Tensor,
     proprio_per_chunk: torch.Tensor,
     first_chunk: int = 0,
+    text_bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run a trunk-rope expert on the taps of one chunk-causal encoder forward.
 
@@ -1042,6 +1055,8 @@ def run_expert_on_taps_k(
             The clean frames are then ``frames_per_chunk * (first_chunk +
             n_chunks - 1)`` frames. Above 0, it takes one noised chunk
             (``n_chunks`` 1), the layout ``noised_frame_offset`` knows.
+        text_bias: the key bias over the rows of a padded text
+            (``TapFeatures.text_bias``), or None (LeRobot addition).
 
     Returns:
         The action velocity ``(1, T, action_patch_dim)`` in the taps dtype.
@@ -1071,6 +1086,8 @@ def run_expert_on_taps_k(
         return list(range(start, start + length))
 
     g_pos = [p for kind in expert.global_order for p in positions(global_spans[kind])]
+    kinds = expert.global_order
+    text_start = sum(global_spans[kind][1] for kind in kinds[: kinds.index("text")])
     s_pos = positions(clean_span) + positions(noised_span)
     g_idx = to_device_async(torch.tensor(g_pos, dtype=torch.long), device)
     s_idx = to_device_async(torch.tensor(s_pos, dtype=torch.long), device)
@@ -1096,4 +1113,5 @@ def run_expert_on_taps_k(
         tokens_per_frame=tokens_per_frame,
         window_size=n_clean + n_noised,
         first_chunk=first_chunk,
+        key_bias=None if text_bias is None else (text_start, text_bias),
     )

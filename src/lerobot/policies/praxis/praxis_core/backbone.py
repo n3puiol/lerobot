@@ -68,7 +68,8 @@ class TapFeatures:
     token ranges of the encoder sequence: ``global_spans`` maps
     ``register``, ``anchor`` and ``text`` to theirs, ``noised_span`` covers
     the noised chunks and ``clean_span`` the clean copies (None for a window
-    of one chunk).
+    of one chunk). ``text_bias`` is the additive key bias over the text rows of a
+    padded text, -inf for the padded ones, or None (LeRobot addition).
     """
 
     taps: list[Tensor]
@@ -80,6 +81,7 @@ class TapFeatures:
     noised_span: tuple[int, int]
     clean_span: tuple[int, int] | None
     n_chunks: int
+    text_bias: Tensor | None = None
 
 
 @dataclass
@@ -755,7 +757,7 @@ class EncoderTower(nn.Module):
                 context.rows = (n_global, n_global + n_noised)
 
         results = []
-        for (x, positions, _, n_text), (out, taps) in zip(inputs, outs, strict=True):
+        for (x, positions, mask, n_text), (out, taps) in zip(inputs, outs, strict=True):
             if self.positive_zero_residual_add:
                 out = out + 0.0
             # The output projection runs once over the noised and the clean tokens.
@@ -786,6 +788,7 @@ class EncoderTower(nn.Module):
                 noised_span=(n_global, n_noised),
                 clean_span=(n_global + n_noised, n_clean) if n_clean else None,
                 n_chunks=kk,
+                text_bias=mask.key_bias[1] if isinstance(mask, AttentionBlocks) and mask.key_bias else None,
             )
             results.append((cond, features))
         return results

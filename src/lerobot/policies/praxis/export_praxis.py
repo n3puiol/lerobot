@@ -479,6 +479,7 @@ class _Sample(nn.Module):
             action_t_per_chunk=time.expand(1, 1),
             proprio_per_chunk=proprio,
             first_chunk=self.chunk,
+            text_bias=taps.text_bias,
         ).float()[0]
 
 
