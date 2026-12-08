@@ -16,6 +16,8 @@
 
 """End-to-end tests of the Cosmos3 policies with tiny backbones: training, inference, save and load."""
 
+import json
+
 import pytest
 import torch
 
@@ -245,3 +247,20 @@ def test_cosmos3_save_and_load(case, tmp_path):
     torch.manual_seed(1)
     loaded_action = loaded_postprocessor(loaded_policy.select_action(loaded_preprocessor(observation)))
     torch.testing.assert_close(loaded_action, action, rtol=0, atol=0)
+
+
+def test_cosmos3_postprocessor_returns_the_action_on_the_cpu(tmp_path):
+    # The released checkpoints save the postprocessor device as cuda, which must not stop a CPU run.
+    case = CASES[0].values[0]
+    policy, preprocessor, postprocessor = make_policy_and_processors(case)
+    preprocessor.save_pretrained(tmp_path)
+    postprocessor.save_pretrained(tmp_path)
+    config_path = tmp_path / "policy_postprocessor.json"
+    saved = json.loads(config_path.read_text())
+    device_step = next(step for step in saved["steps"] if step["registry_name"] == "device_processor")
+    device_step["config"]["device"] = "cuda"
+    config_path.write_text(json.dumps(saved))
+
+    _, loaded_postprocessor = make_pre_post_processors(policy.config, pretrained_path=tmp_path)
+    action = loaded_postprocessor(torch.zeros(BATCH_SIZE, len(case["action_names"])))
+    assert action.device.type == "cpu"

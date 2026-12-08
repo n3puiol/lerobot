@@ -654,7 +654,7 @@ def make_cosmos3_pre_post_processors_from_pretrained(
     """
     Load the processors of a checkpoint, with the data layout and recipe fields of the active config (action
     names, state action, cameras, view size, frame rate, view description, chunk size, CFG dropout) over the
-    saved ones. Explicit overrides win.
+    saved ones, and the postprocessor moves the action to the CPU. Explicit overrides win.
     """
     # The dataset statistics arrive as normalizer overrides.
     del dataset_stats, dataset_meta
@@ -679,13 +679,16 @@ def make_cosmos3_pre_post_processors_from_pretrained(
         },
         "cosmos3_tokenizer_processor": {"cfg_dropout_rate": config.cfg_dropout_rate},
     }
-    for step, values in (preprocessor_overrides or {}).items():
-        pinned_pre[step] = {**pinned_pre.get(step, {}), **values}
+    # The released checkpoints save this device as cuda, which breaks every run without CUDA.
+    pinned_post: dict[str, dict[str, Any]] = {"device_processor": {"device": "cpu"}}
+    for pinned, overrides in ((pinned_pre, preprocessor_overrides), (pinned_post, postprocessor_overrides)):
+        for step, values in (overrides or {}).items():
+            pinned[step] = {**pinned.get(step, {}), **values}
     return load_pretrained_policy_processors(
         pretrained_path,
         revision=revision,
         preprocessor_overrides=pinned_pre,
-        postprocessor_overrides=postprocessor_overrides,
+        postprocessor_overrides=pinned_post,
         preprocessor_config_filename=preprocessor_config_filename,
         postprocessor_config_filename=postprocessor_config_filename,
         trust_remote_code=config.trust_remote_code,
