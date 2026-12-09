@@ -14,7 +14,8 @@ The autoencoder maps RGB video to latents and back. Shapes:
 Numerics follow the original implementation:
 
 * The weights are rounded twice: float32 to float16, then to bfloat16.
-* The convolutions run under float16 autocast.
+* The convolutions run under float16 autocast. On CPU they run in float32
+  instead: most CPUs have no fast float16 or bfloat16 3-D convolution.
 * The latent normalisation ``(mu - mean) / std`` uses float32 constants.
 
 The encoder has two paths:
@@ -36,6 +37,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F  # noqa: N812
 from torch import Tensor, nn
+from torch.overrides import TorchFunctionMode
 
 from .kernels import vae_encoder_triton as K  # noqa: N812
 
@@ -734,6 +736,17 @@ class StreamEncode:
 # ---------------------------------------------------------------------------
 
 
+class _Float32Convs(TorchFunctionMode):
+    """Run convolutions in float32 with float32 copies of their weights: CPU autocast has no float32 mode."""
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func in (F.conv2d, F.conv3d):
+            args = tuple(a.float() if isinstance(a, Tensor) else a for a in args)
+            kwargs = {k: v.float() if isinstance(v, Tensor) else v for k, v in kwargs.items()}
+        return func(*args, **kwargs)
+
+
 class Autoencoder(nn.Module):
     """The Wan2.2 video autoencoder with the policy pre- and post-processing."""
 
@@ -826,8 +839,8 @@ class Autoencoder(nn.Module):
         dev_type = x.device.type
         outs = []
         with (
-            torch.autocast(dev_type, dtype=torch.bfloat16),
-            torch.autocast(dev_type, dtype=torch.float16),
+            torch.autocast(dev_type, dtype=torch.bfloat16, enabled=dev_type != "cpu"),
+            _Float32Convs() if dev_type == "cpu" else torch.autocast(dev_type, dtype=torch.float16),
         ):
             mean, inv_std = self.scale
             for i in range(n):
@@ -844,8 +857,8 @@ class Autoencoder(nn.Module):
         z = from_policy_latent(latent.to(torch.bfloat16))
         dev_type = z.device.type
         with (
-            torch.autocast(dev_type, dtype=torch.bfloat16),
-            torch.autocast(dev_type, dtype=torch.float16),
+            torch.autocast(dev_type, dtype=torch.bfloat16, enabled=dev_type != "cpu"),
+            _Float32Convs() if dev_type == "cpu" else torch.autocast(dev_type, dtype=torch.float16),
         ):
             mean, inv_std = self.scale
             z = z / inv_std.view(1, Z_DIM, 1, 1, 1) + mean.view(1, Z_DIM, 1, 1, 1)

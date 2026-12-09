@@ -22,6 +22,7 @@ frozen parts and the same observations, and require bitwise equal commands.
 from __future__ import annotations
 
 import json
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -37,6 +38,7 @@ from lerobot.policies.praxis.configuration_praxis import (
     PraxisConfig,
 )
 from lerobot.policies.praxis.modeling_praxis import OBS_SCENE_SEED, PraxisPolicy
+from lerobot.policies.praxis.praxis_core import vae
 from lerobot.policies.praxis.praxis_core.checkpoint import save_checkpoint, verify_checksums
 from lerobot.policies.praxis.processor_praxis import droid7_to_pose8, pose8_to_droid7, pose12_grip_to_droid7
 from lerobot.utils.constants import ACTION, OBS_STATE
@@ -634,6 +636,23 @@ def test_kernels_import_without_triton() -> None:
     )
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=600)
     assert result.returncode == 0 and "ok" in result.stdout, result.stderr[-2000:]
+
+
+def test_vae_convolutions_run_in_float32_on_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Most CPUs have no fast float16 or bfloat16 3-D convolution, so the eager VAE runs them in float32."""
+    monkeypatch.setattr(vae, "Encoder", partial(vae.Encoder, dim=8))
+    monkeypatch.setattr(vae, "Decoder", partial(vae.Decoder, dim=8))
+    model = vae.Autoencoder().to(torch.bfloat16).eval()
+    dtypes = set()
+    for module in model.modules():
+        if isinstance(module, vae.CausalConv3d):
+            module.register_forward_hook(lambda _module, _args, out: dtypes.add(out.dtype))
+
+    latent = model.encode_eager(torch.zeros(1, 3, 1, 32, 32, dtype=torch.uint8))
+    model.decode(latent)
+
+    assert dtypes == {torch.float32}
+    assert all(p.dtype == torch.bfloat16 for p in model.parameters())
 
 
 def test_one_instruction_row_serves_every_environment() -> None:
