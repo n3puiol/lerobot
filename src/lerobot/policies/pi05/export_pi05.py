@@ -49,7 +49,6 @@ from lerobot.bundle import NOISE, TASK_EMBEDDINGS, TASK_LENGTH, ProgramRun, clea
 from lerobot.export import (
     BFLOAT16_STEPS_TOLERANCE,
     BFLOAT16_TOLERANCE,
-    FLOAT32_TOLERANCE,
     ChainRecipe,
     ChunkActions,
     ExecuTorchTensorRTConfig,
@@ -437,7 +436,7 @@ class PaliGemmaChainRecipe(ChainRecipe):
             raise ValueError(f"This {policy_config.type} checkpoint cannot be exported: {error}") from error
         self.preprocessor, self.postprocessor = load_processors(policy_config)
         bfloat16 = policy_config.dtype == torch.bfloat16
-        self._set_tolerances(cfg, self.bfloat16_tolerance if bfloat16 else FLOAT32_TOLERANCE)
+        self._set_tolerances(cfg, self.bfloat16_tolerance if bfloat16 else self.float32_tolerance)
         # The chain against the whole policy is PyTorch against PyTorch, so --tolerance, which allows for the
         # compiler, does not loosen it. Their attention kernels and the order of their sums still differ: in
         # bfloat16 that moved pi0.5's actions by up to 0.03 on random frames and LIBERO's test frame. In

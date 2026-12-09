@@ -110,17 +110,6 @@ def test_the_test_case_is_made_before_a_part_is_quantized(checkpoint):
     np.testing.assert_array_equal(case.actions, untouched.test_case().actions)
 
 
-def test_refuses_parts_that_compute_other_actions_than_the_policy(checkpoint, monkeypatch):
-    recipe = Cosmos3ExportRecipe.load(recipe_config(checkpoint))
-    policy_class = type(recipe.policy)
-    predict = policy_class.predict_action_chunk
-    monkeypatch.setattr(
-        policy_class, "predict_action_chunk", lambda *args, **kwargs: predict(*args, **kwargs) + 1e-4
-    )
-    with pytest.raises(ValueError, match="compute other actions than"):
-        list(recipe.parts())
-
-
 def test_each_program_holds_only_the_weights_it_runs(checkpoint):
     recipe = Cosmos3ExportRecipe.load(recipe_config(checkpoint))
     weights = {p.data_ptr() for p in recipe.policy.parameters()}
@@ -132,6 +121,21 @@ def test_each_program_holds_only_the_weights_it_runs(checkpoint):
         assert held == {p.data_ptr() for p in part.module.parameters()}, part.name
         # The video is never decoded.
         assert not held & decoder, part.name
+
+
+@pytest.mark.parametrize("tolerance", [None, 0.1])
+def test_refuses_parts_that_compute_other_actions_than_the_policy(checkpoint, monkeypatch, tolerance):
+    cfg = recipe_config(checkpoint)
+    cfg.tolerance = tolerance
+    recipe = Cosmos3ExportRecipe.load(cfg)
+    policy_class = type(recipe.policy)
+    predict = policy_class.predict_action_chunk
+    monkeypatch.setattr(
+        policy_class, "predict_action_chunk", lambda *args, **kwargs: predict(*args, **kwargs) + 1e-4
+    )
+    # Only the compiled bundle allows for the canvas's rounding and for --tolerance: 1e-4 is under both.
+    with pytest.raises(ValueError, match="compute other actions than"):
+        list(recipe.parts())
 
 
 def test_the_held_domain_projection_matches_the_policy_for_that_domain():

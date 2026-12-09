@@ -175,7 +175,7 @@ class GrootExportRecipe(ChainRecipe):
         self._metadata = dataset_metadata(cfg)
         self._generator = torch.Generator().manual_seed(cfg.seed)
         bfloat16 = config.use_bf16 or config.dtype == torch.bfloat16
-        default_tolerance = self.bfloat16_tolerance if bfloat16 else FLOAT32_TOLERANCE
+        default_tolerance = self.bfloat16_tolerance if bfloat16 else self.float32_tolerance
         self._set_tolerances(cfg, default_tolerance)
         self.task = export_task(cfg, self._metadata, "GR00T")
         features = self._robot_features(config)

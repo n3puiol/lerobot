@@ -44,6 +44,7 @@ from torch import Tensor, nn
 from lerobot.bundle import NOISE, ProgramRun
 from lerobot.export import (
     BFLOAT16_STEPS_TOLERANCE,
+    FLOAT32_TOLERANCE,
     ChainRecipe,
     Part,
     ReplayDraws,
@@ -304,6 +305,12 @@ class Cosmos3ExportRecipe(ChainRecipe):
 
     # The solver runs 30 steps by default.
     bfloat16_tolerance = BFLOAT16_STEPS_TOLERANCE
+    # The canvas rounds a float32 bicubic resize to uint8 levels, and a random test frame puts about 1% of the
+    # resized values on or very near the halfway point between two levels, where float32 rounding alone picks the
+    # level. On Cosmos3-Edge-Policy-LIBERO a float64 resize, or one that rounds those values to a random side, moved
+    # eager PyTorch's actions by up to 5.1e-4, and ExecuTorch's resize, within 1.1e-4 levels of PyTorch's, by
+    # 1.9e-4. A 1% scale error in one of its 28 layers moved them by 6.0e-4, and a skipped layer by 1.3e-2.
+    float32_tolerance = 1e-3
     policy_name = "Cosmos3"
     text_steps = (Cosmos3IdleFrameProcessorStep, Cosmos3PromptProcessorStep, Cosmos3TokenizerProcessorStep)
     policy: Cosmos3Policy
@@ -320,6 +327,11 @@ class Cosmos3ExportRecipe(ChainRecipe):
         policy.to(self._device)
         super().__init__(policy, preprocessor, postprocessor, cfg)
         config = policy.config
+        # In float32 the chain against the whole policy is PyTorch against PyTorch, where the canvas rounds the same
+        # way, so neither `float32_tolerance` nor --tolerance, which allow for the compiler, loosen it. They matched
+        # to 1.9e-6 on Cosmos3-Edge-Policy-LIBERO.
+        if config.dtype != torch.bfloat16:
+            self.policy_tolerance = FLOAT32_TOLERANCE
         if config.guidance_scale != 1.0:
             raise ValueError(
                 "Cosmos3 exports without classifier-free guidance: use a checkpoint with guidance_scale=1, not "

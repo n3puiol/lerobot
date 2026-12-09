@@ -756,6 +756,9 @@ class ExportRecipe(abc.ABC):
         - **bfloat16_tolerance** (`float`) -- The default tolerance of a bfloat16 or float16 checkpoint. A
           recipe whose policy measured more raises it, such as pi0.5's to `BFLOAT16_STEPS_TOLERANCE` for its ten
           bfloat16 denoising steps.
+        - **float32_tolerance** (`float`) -- The default tolerance of a float32 checkpoint. A recipe raises it
+          when correct float32 computations of its policy's own preprocessing move its actions by more, such as
+          Cosmos3's, whose video canvas rounds resized values on or very near a halfway point to uint8 levels.
         - **tf32** (`bool`) -- Whether the programs may round float32 products to TF32 when the backend does
           (`ExportBackendConfig.tf32`). The bundle's check of a float32 checkpoint then allows
           `bfloat16_tolerance`, at most `BFLOAT16_STEPS_TOLERANCE`, divided by `TF32_TOLERANCE_DIVISOR`; the
@@ -768,6 +771,7 @@ class ExportRecipe(abc.ABC):
     """
 
     bfloat16_tolerance: float = BFLOAT16_TOLERANCE
+    float32_tolerance: float = FLOAT32_TOLERANCE
     tf32: bool = True
     quantizations: ClassVar[tuple[str, ...]] = ()
 
@@ -794,7 +798,7 @@ class ExportRecipe(abc.ABC):
         self.cfg = cfg
         self.config: PreTrainedConfig = policy.config
         self.task: str | None = None
-        self._set_tolerances(cfg, _default_tolerance(policy, self.bfloat16_tolerance))
+        self._set_tolerances(cfg, _default_tolerance(policy, self.bfloat16_tolerance, self.float32_tolerance))
 
     def _set_tolerances(self, cfg: ExportConfig, default: float) -> None:
         """Set `tolerance`, `cfg`'s or `default`, and `bundle_tolerance`, which may be larger.
@@ -1122,7 +1126,7 @@ class ActionChunkRecipe(ExportRecipe):
             step,
             self._generator,
             self.tolerance,
-            _default_tolerance(self.policy, self.bfloat16_tolerance),
+            _default_tolerance(self.policy, self.bfloat16_tolerance, self.float32_tolerance),
             self.policy.config.type,
         )
         return with_continuous_actions(
@@ -1468,10 +1472,12 @@ def _integer_range(args: tuple, kwargs: dict[str, Any]) -> tuple[int, int, tuple
     return values["low"], values["high"], tuple(values["size"])
 
 
-def _default_tolerance(policy: PreTrainedPolicy, bfloat16_tolerance: float) -> float:
+def _default_tolerance(
+    policy: PreTrainedPolicy, bfloat16_tolerance: float, float32_tolerance: float
+) -> float:
     if any(p.dtype in _HALF for p in policy.parameters()):
         return bfloat16_tolerance
-    return FLOAT32_TOLERANCE
+    return float32_tolerance
 
 
 def preprocessor_renames(preprocessor: PolicyProcessorPipeline) -> dict[str, str]:
