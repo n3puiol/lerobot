@@ -129,6 +129,27 @@ def test_text_layers_in_ranges_match_qwen3_vl_forward(model, rope_positions):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+def test_text_layers_add_deepstack_features_in_static_shapes(model):
+    input_ids, attention_mask, pixel_values, grid_thw = _inputs(model)
+    grid = Qwen3VisionGrid.build(model.visual, grid_thw)
+    image_mask = input_ids == IMAGE_TOKEN_ID
+    text = model.language_model
+
+    class Layers(torch.nn.Module):
+        def forward(self, hidden, attention_mask, image_mask, *deepstack):
+            return qwen3_text_layers(text, hidden, attention_mask, image_mask, list(deepstack), range(0, 1))
+
+    with torch.no_grad():
+        inputs_embeds = model.get_input_embeddings()(input_ids)
+        hidden, deepstack = qwen3_vl_image_embeds(
+            model, inputs_embeds, pixel_values, grid_thw, grid, image_mask
+        )
+        args = (hidden, attention_mask, image_mask, *deepstack)
+        program = torch.export.export(Layers(), args, strict=False)
+        torch.testing.assert_close(program.module()(*args), Layers()(*args), rtol=0, atol=0)
+    assert data_dependent_nodes(program) == []
+
+
 def test_qwen3_vl_forward_rejects_a_wrong_image_token_count(model):
     input_ids, attention_mask, pixel_values, grid_thw = _inputs(model)
     image_mask = input_ids == IMAGE_TOKEN_ID

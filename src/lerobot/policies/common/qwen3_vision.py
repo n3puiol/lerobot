@@ -235,5 +235,20 @@ def qwen3_text_layers(
             position_embeddings=position_embeddings,
         )
         if index < len(deepstack_features):
-            hidden_states = model._deepstack_process(hidden_states, image_mask, deepstack_features[index])
+            hidden_states = _add_deepstack(hidden_states, image_mask, deepstack_features[index])
     return hidden_states
+
+
+def _add_deepstack(hidden_states: Tensor, image_mask: Tensor, features: Tensor) -> Tensor:
+    """`Qwen3VLTextModel._deepstack_process`, which adds `features` at the image tokens in order, in static shapes.
+
+    The stock method goes through a boolean mask, which an exported program keeps as value-dependent nodes on the
+    CPU. Here each token gathers a row, a zero row for a text token. The rows depend on `image_mask` alone, so a
+    program folds them into a constant when its prompt is fixed. `features` has one row per image token, in the
+    mask's order, as `qwen3_vl_image_embeds` checks; a check here would bring back a value-dependent node.
+    """
+    mask = image_mask.flatten()
+    rows = torch.where(mask, mask.cumsum(0) - 1, features.shape[0])
+    features = features.to(hidden_states.dtype)
+    features = torch.cat([features, features.new_zeros(1, features.shape[1])])
+    return hidden_states + features[rows].view_as(hidden_states)
