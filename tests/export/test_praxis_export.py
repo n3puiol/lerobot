@@ -15,6 +15,7 @@
 """Praxis-1's export recipe: what it refuses to export, its bundle, and the check of its parts."""
 
 import dataclasses
+import functools
 import json
 import logging
 import sys
@@ -685,6 +686,33 @@ def test_the_encode_part_encodes_the_executed_chunk_in_one_pass(tmp_path, monkey
     with torch.no_grad():
         encode.module(*encode.example_inputs)
     assert calls == [{"streamed": False}]
+
+
+def test_on_cpu_encode_is_traced_with_float32_weights_and_casts_none(tmp_path, monkeypatch):
+    """On CPU the autoencoder computes in float32, so `encode` should hold float32 weights, not cast its bfloat16
+    weights on every call."""
+    recipe = make_recipe(tmp_path / "checkpoint", monkeypatch)
+    monkeypatch.setattr(praxis_vae, "Encoder", functools.partial(praxis_vae.Encoder, dim=8))
+    monkeypatch.setattr(praxis_vae, "Decoder", functools.partial(praxis_vae.Decoder, dim=8))
+    recipe.policy._frozen.vae = Autoencoder().to(torch.bfloat16).eval()
+    # A random autoencoder encodes the policy's streamed clips and the part's one pass differently.
+    recipe.tolerance = float("inf")
+    parts = recipe.parts()
+    encode = next(parts)
+    assert encode.name == "encode"
+    with torch.no_grad():
+        program = torch.export.export(encode.module, encode.example_inputs, strict=False)
+        program = program.run_decompositions({})
+    weights = {**program.graph_signature.inputs_to_parameters, **program.graph_signature.inputs_to_buffers}
+    casts = [
+        node.name
+        for node in program.graph.nodes
+        if node.target == torch.ops.aten._to_copy.default and node.args[0].name in weights
+    ]
+    assert casts == []
+    assert {value.dtype for value in program.state_dict.values()} == {torch.float32}
+    parts.close()
+    assert {parameter.dtype for parameter in recipe.policy.vae.parameters()} == {torch.bfloat16}
 
 
 def test_every_chunk_reads_the_noise_and_the_kept_frames(tmp_path, monkeypatch):

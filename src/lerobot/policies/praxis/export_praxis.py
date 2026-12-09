@@ -77,6 +77,7 @@ from lerobot.export import (
     RunPlan,
     TaskTokenData,
     TestCase,
+    in_float32,
     play_from_reset,
     preprocessor_renames,
     random_frame,
@@ -1036,17 +1037,22 @@ class PraxisExportRecipe(ActionChunkRecipe):
                 elif tensorrt and name == "encode":
                     # TensorRT pads the autoencoder's convolution filters again on each call when they are inputs.
                     weight_modules = ()
-                yield Part(
-                    name,
-                    module,
-                    examples[name],
-                    runs[name].inputs,
-                    runs[name].outputs,
-                    check,
-                    options,
-                    operators,
-                    weight_modules,
-                )
+                # On CPU the autoencoder computes in float32. Traced with float32 weights, `encode` holds them as
+                # float32 constants instead of casting its bfloat16 weights on every call. The traced program shares
+                # these weights, which turn back to bfloat16 at the next part, after the worker has saved it.
+                float32 = name == "encode" and self.cfg.backend.device == "cpu"
+                with in_float32(module) if float32 else contextlib.nullcontext():
+                    yield Part(
+                        name,
+                        module,
+                        examples[name],
+                        runs[name].inputs,
+                        runs[name].outputs,
+                        check,
+                        options,
+                        operators,
+                        weight_modules,
+                    )
 
     def _top_k_sum(self) -> praxis_layers.TopKSum | None:
         """The TensorRT plugin of the top-k sum, for TensorRT in bfloat16, the plugin's input dtype."""
