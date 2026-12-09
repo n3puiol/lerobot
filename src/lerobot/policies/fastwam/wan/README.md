@@ -17,6 +17,8 @@ Copied files:
   FastWAM's DiT uses SDPA instead (see `video_dit.py`). `rope_apply` and
   `unpatchify` take the grid sizes as a list of `(f, h, w)` tuples instead of a
   `[B, 3]` tensor, so torch.export does not read them back from a tensor.
+  `rope_params` returns complex64 tables and `rope_apply` rotates float32 values
+  (upstream: complex128 and float64), since CPU backends have no float64 kernels.
 - `get_sampling_sigmas` in `video_dit.py` (was `wan/utils/fm_solvers.py`), inlined
   next to its only caller.
 

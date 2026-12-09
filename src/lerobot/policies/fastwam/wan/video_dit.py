@@ -282,14 +282,14 @@ def retract_video_rope(
         x = rem % w
         coords = (t, y, x)
         counts = (c_t, c_h, c_w)
-        multiplier = torch.ones(seq_len_i, c, dtype=torch.complex128, device=keys.device)
+        multiplier = torch.ones(seq_len_i, c, dtype=torch.complex64, device=keys.device)
         start = 0
         for axis_coord, axis_count, axis_pool in zip(coords, counts, pools, strict=True):
             # Pair p of this axis was rotated by row `axis_coord` of its frequency pool;
             # de-rotation multiplies by the conjugate of that rotator. Reapplication (when
             # enabled) multiplies pair p by the action rotator at the token's temporal
             # position t_p: exp(i * t_p * nu_p), i.e. row t_p of the action grid.
-            multiplier[:, start : start + axis_count] = axis_pool[axis_coord].to(torch.complex128).conj()
+            multiplier[:, start : start + axis_count] = axis_pool[axis_coord].conj()
             if action_freqs is not None:
                 if temporal_positions is None:
                     tau = torch.zeros(seq_len_i, dtype=torch.long, device=keys.device)
@@ -299,7 +299,7 @@ def retract_video_rope(
                     multiplier[:, start : start + axis_count] * action_freqs[tau, start : start + axis_count]
                 )
             start += axis_count
-        keys_i = keys[i, :seq_len_i].to(torch.float64)
+        keys_i = keys[i, :seq_len_i].to(torch.float32)
         # [S_i, H, c] complex rotary pairs (heads dim -1, mirroring rope_apply's reshape)
         pairs = torch.view_as_complex(keys_i.reshape(seq_len_i, -1, c, 2))
         pairs = pairs * multiplier.unsqueeze(1)
@@ -310,7 +310,6 @@ def retract_video_rope(
 def apply_dense_rope(x: torch.Tensor, freqs: torch.Tensor, num_heads: int) -> torch.Tensor:
     x = rearrange(x, "b s (n d) -> b s n d", n=num_heads)
     x_out = torch.view_as_complex(x.to(torch.float32).reshape(x.shape[0], x.shape[1], x.shape[2], -1, 2))
-    freqs = freqs.to(torch.complex64) if freqs.device.type == "npu" else freqs
     x_out = torch.view_as_real(x_out * freqs).flatten(2)
     return x_out.to(x.dtype)
 

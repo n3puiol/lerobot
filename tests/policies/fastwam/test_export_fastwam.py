@@ -91,6 +91,28 @@ def test_without_a_seed_the_bundle_draws_fastwams_noise(monkeypatch):
     assert part.inputs == [IMAGE, OBS_STATE, "noise"]
 
 
+def test_wans_rotary_embeddings_trace_without_float64():
+    # CPU backends such as XNNPACK have no float64 kernels.
+    from lerobot.policies.fastwam.wan import retract_video_rope
+    from lerobot.policies.fastwam.wan.model import rope_apply, rope_params
+
+    freqs, grid = rope_params(8, 12), [(2, 2, 2)]
+
+    class Roundtrip(nn.Module):
+        def forward(self, x):
+            return retract_video_rope(rope_apply(x, grid, freqs).flatten(2), freqs, grid)
+
+    x = torch.randn(1, 8, 2, 12)
+    program = torch.export.export(Roundtrip(), (x,), strict=False)
+    dtypes = {
+        node.meta["val"].dtype
+        for node in program.graph.nodes
+        if isinstance(node.meta.get("val"), torch.Tensor)
+    }
+    assert not dtypes & {torch.float64, torch.complex128}
+    torch.testing.assert_close(program.module()(x), x.flatten(2))
+
+
 def test_the_export_checks_the_actions_before_the_toggle():
     """The export checks a program on the actions before the toggle, which rounding alone can flip."""
     assert FastWAMActionToggleProcessorStep([6]).without_threshold() is None
