@@ -758,7 +758,8 @@ class ExportRecipe(abc.ABC):
           bfloat16 denoising steps.
         - **float32_tolerance** (`float`) -- The default tolerance of a float32 checkpoint. A recipe raises it
           when correct float32 computations of its policy's own preprocessing move its actions by more, such as
-          Cosmos3's, whose video canvas rounds resized values on or very near a halfway point to uint8 levels.
+          Cosmos3's, whose video canvas rounds resized values on or very near a halfway point to uint8 levels, or
+          when a part of its policy always runs in bfloat16, such as FLUX3's video encoder.
         - **tf32** (`bool`) -- Whether the programs may round float32 products to TF32 when the backend does
           (`ExportBackendConfig.tf32`). The bundle's check of a float32 checkpoint then allows
           `bfloat16_tolerance`, at most `BFLOAT16_STEPS_TOLERANCE`, divided by `TF32_TOLERANCE_DIVISOR`; the

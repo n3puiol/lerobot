@@ -31,7 +31,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from lerobot.export import ActionChunkRecipe, ExecuTorchTensorRTConfig, Part
+from lerobot.export import BFLOAT16_TOLERANCE, ActionChunkRecipe, ExecuTorchTensorRTConfig, Part
 from lerobot.policies import PreTrainedPolicy
 from lerobot.processor import policy_output_to_transition, transition_to_policy_action
 
@@ -40,6 +40,10 @@ from .f3.packing import LATENT_CHANNELS
 
 class Flux3ExportRecipe(ActionChunkRecipe):
     """[`ActionChunkRecipe`] with FLUX3's seeded video and action noise held in its program."""
+
+    # FLUX3 encodes its cameras in bfloat16 whatever its dtype. Running only that encoder on a Mac's GPU instead of its
+    # CPU moved a float32 policy's actions by 2.3e-2 in eager PyTorch, and its MLX bundle differed by 2.1e-2.
+    float32_tolerance = BFLOAT16_TOLERANCE
 
     @staticmethod
     def predict_chunk(policy: PreTrainedPolicy, batch: dict[str, Any], noise: Tensor | None) -> Tensor:

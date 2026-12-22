@@ -16,6 +16,7 @@
 
 import pytest
 
+from lerobot.export import BFLOAT16_TOLERANCE
 from lerobot.export.backends.executorch_tensorrt import ExecuTorchTensorRTConfig
 from tests.policies.flux3.export_stand_in import make_recipe
 
@@ -28,3 +29,8 @@ def test_flux3_turns_off_weight_sharing_only_for_tensorrt(monkeypatch, tensorrt)
         recipe.cfg.backend = ExecuTorchTensorRTConfig()
     [part] = recipe.parts()
     assert part.compile_options == ({"deduplicate_weights": False} if tensorrt else {})
+
+
+def test_a_float32_flux3_gets_the_bfloat16_tolerance(monkeypatch):
+    """Its video encoder runs in bfloat16 whatever the policy's dtype."""
+    assert make_recipe(monkeypatch).tolerance == BFLOAT16_TOLERANCE
