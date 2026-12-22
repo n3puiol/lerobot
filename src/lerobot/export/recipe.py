@@ -1646,7 +1646,19 @@ def robot_features(
         for name, f in features.items()
         if name.startswith(f"{OBS_STR}.") and renames.get(name, name) in inputs
     }
-    missing = sorted(set(inputs) - {renames.get(name, name) for name in kept})
+    absent = set(inputs) - {renames.get(name, name) for name in kept}
+    # A camera the dataset lacks was missing in training too, and the policy trained without it: one that reads
+    # several cameras, such as a fine-tuned SmolVLA or Pi0.5 keeping its pretrained camera slots, skips or masks
+    # it. So the robot does not send it either. Any other missing input is an error.
+    cameras = sorted(name for name in absent if inputs[name].type is FeatureType.VISUAL)
+    if cameras:
+        logger.warning(
+            "The dataset has no camera the policy reads as %s, even after the renames its preprocessor saved "
+            "(%s): the policy runs without them, as it trained.",
+            cameras,
+            renames,
+        )
+    missing = sorted(absent - set(cameras))
     if missing:
         raise ValueError(
             f"The dataset gives nothing the policy reads as {missing}, even after its preprocessor's renames "

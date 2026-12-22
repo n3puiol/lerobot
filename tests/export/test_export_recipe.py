@@ -678,6 +678,45 @@ def test_recipe_refuses_a_depth_map_the_dataset_marks():
         robot_features(config, PolicyProcessorPipeline(steps=[]), SimpleNamespace(features=features))
 
 
+def test_recipe_leaves_out_a_pretrained_camera_the_dataset_lacks(caplog):
+    from lerobot.processor import RenameObservationsProcessorStep
+
+    wrist, spare = f"{OBS_IMAGES}.camera2", f"{OBS_IMAGES}.camera3"
+    config = SmolVLAConfig(
+        input_features={
+            IMAGE: PolicyFeature(type=FeatureType.VISUAL, shape=(3, 32, 32)),
+            wrist: PolicyFeature(type=FeatureType.VISUAL, shape=(3, 32, 32)),
+            spare: PolicyFeature(type=FeatureType.VISUAL, shape=(3, 32, 32)),
+            OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(32,)),
+        },
+        output_features={ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(3,))},
+    )
+    recorded = f"{OBS_IMAGES}.wrist camera"
+    preprocessor = PolicyProcessorPipeline(
+        steps=[RenameObservationsProcessorStep(rename_map={recorded: wrist})]
+    )
+    metadata = SimpleNamespace(
+        features={
+            IMAGE: {"dtype": "video", "shape": (48, 64, 3), "names": ["height", "width", "channels"]},
+            recorded: {"dtype": "video", "shape": (48, 64, 3), "names": ["height", "width", "channels"]},
+            OBS_STATE: {"dtype": "float32", "shape": (6,), "names": None},
+        },
+    )
+    with caplog.at_level("WARNING"):
+        features = robot_features(config, preprocessor, metadata)
+    assert frame_shapes(features) == {IMAGE: (48, 64, 3), recorded: (48, 64, 3), OBS_STATE: (6,)}
+    assert spare in caplog.text
+
+
+def test_recipe_refuses_a_dataset_without_the_state_the_policy_reads():
+    config = act_config()
+    metadata = SimpleNamespace(
+        features={IMAGE: {"dtype": "video", "shape": (32, 32, 3), "names": ["height", "width", "channels"]}},
+    )
+    with pytest.raises(ValueError, match="gives nothing the policy reads"):
+        robot_features(config, PolicyProcessorPipeline(steps=[]), metadata)
+
+
 def test_a_strict_load_refuses_a_peft_adapter_that_lacks_a_weight(tmp_path):
     peft = pytest.importorskip("peft")
     from safetensors.torch import load_file, save_file
