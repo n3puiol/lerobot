@@ -578,6 +578,11 @@ def test_sparse_moe_matches_per_token_reference():
     actual = experts._sparse_forward(weights, selected, hidden)
     torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
 
+    # MLX's GPU scatter takes no int64, so the exported count of each expert's tokens must be int32.
+    program = torch.export.export(experts, (weights, selected, hidden), strict=False)
+    [count] = program.graph.find_nodes(op="call_function", target=torch.ops.aten.scatter_add_.default)
+    assert count.meta["val"].dtype is torch.int32
+
 
 @skip_if_package_missing("transformers")
 def test_expert_caches_follow_a_dtype_cast():
