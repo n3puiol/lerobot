@@ -160,3 +160,7 @@ def test_rotary_embedding_matches_the_complex_formula() -> None:
     (plain_query, plain_key), (query, key) = seen
     torch.testing.assert_close(query, _complex_rotation(rope, grid, plain_query))
     torch.testing.assert_close(key, _complex_rotation(rope, grid, plain_key))
+    # Many on-device backends have no float64.
+    program = torch.export.export(attn, (x, x, x, table[:, :, None]), strict=False)
+    values = [node.meta.get("val") for node in program.graph.nodes]
+    assert torch.float64 not in {value.dtype for value in values if isinstance(value, torch.Tensor)}

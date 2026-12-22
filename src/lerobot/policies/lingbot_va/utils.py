@@ -645,7 +645,8 @@ class WanAttention(nn.Module):
         if rotary_emb is not None:
 
             def apply_rotary_emb(x, freqs):
-                real, imag = x.to(torch.float64).reshape(x.shape[0], x.shape[1], x.shape[2], -1, 2).unbind(-1)
+                # Not in float64, which many on-device backends do not have.
+                real, imag = x.to(torch.float32).reshape(x.shape[0], x.shape[1], x.shape[2], -1, 2).unbind(-1)
                 cos, sin = freqs.unbind(-1)
                 x_out = torch.stack([real * cos - imag * sin, real * sin + imag * cos], dim=-1).flatten(3)
                 return x_out.to(x.dtype)
