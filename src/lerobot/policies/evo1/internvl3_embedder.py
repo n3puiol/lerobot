@@ -50,7 +50,7 @@ def _batched_resize_01(images: torch.Tensor, image_size: int) -> torch.Tensor:
 
     Numerically mirrors InternVL3's reference PIL preprocessing
     (``to_pil_image`` -> ``Image.resize`` -> ``to_tensor``): the float input is quantized to uint8
-    exactly as ``to_pil_image`` does, then resized with bicubic interpolation and antialiasing,
+    as ``to_pil_image`` does, then resized with bicubic interpolation and antialiasing,
     which matches PIL's default resampler. Matching the reference pixel-for-pixel keeps the policy
     interchangeable with checkpoints produced by the upstream EVO1 preprocessing.
 
@@ -61,8 +61,9 @@ def _batched_resize_01(images: torch.Tensor, image_size: int) -> torch.Tensor:
         float32 tensor of shape ``(N, C, image_size, image_size)`` with values in ``[0, 1]``.
     """
     # to_pil_image() quantizes float [0, 1] to uint8 (x * 255, truncated); replicate that so the
-    # bicubic resample sees the same integer pixels PIL would.
-    pixels_u8 = (images * 255.0).clamp(0, 255).to(torch.uint8)
+    # bicubic resample sees the same integer pixels PIL would. The slack keeps a level whose division
+    # by 255 came out a rounding step low, as Vulkan allows.
+    pixels_u8 = (images * 255.0 + 1e-3).clamp(0, 255).to(torch.uint8)
     resized = tvf.resize(
         pixels_u8, [image_size, image_size], interpolation=InterpolationMode.BICUBIC, antialias=True
     )

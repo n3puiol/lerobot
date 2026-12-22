@@ -831,8 +831,9 @@ class _ImagesAndState(nn.Module):
         )
         images = []
         for index, camera in enumerate(self.cameras):
-            # As the packing step converts each camera to 8 bits.
-            image = (obs[camera].clamp(0, 1) * 255).trunc()
+            # As the packing step converts each camera to 8 bits. The slack keeps a level whose division by 255
+            # came out a rounding step low, as Vulkan allows.
+            image = (obs[camera].clamp(0, 1) * 255 + 1e-3).trunc()
             for stage in range(self.num_stages[index]):
                 rows, columns = (
                     getattr(self, f"rows_{index}_{stage}"),

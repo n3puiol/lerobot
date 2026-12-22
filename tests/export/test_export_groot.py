@@ -376,6 +376,25 @@ def test_export_refuses_images_or_a_state_the_saved_processor_does_not_make(
         GrootExportRecipe(_export_config(GrootConfig.from_pretrained(checkpoint), tmp_path))
 
 
+def test_the_program_cuts_a_camera_to_its_levels_where_a_division_by_255_rounds_down(
+    checkpoint, tmp_path, monkeypatch
+):
+    from lerobot.policies.groot import export_groot
+
+    recipe = GrootExportRecipe(_export_config(GrootConfig.from_pretrained(checkpoint), tmp_path))
+    frame = [torch.from_numpy(recipe._frame[name]) for name in recipe._images.frame_names]
+    pixels, _ = recipe._images(*frame)
+    to_input = export_groot.to_policy_input
+    # A rounding step below each level, and most of the way to the next one.
+    for change in (lambda x: torch.nextafter(x, torch.zeros(())), lambda x: x + 0.9 / 255):
+        monkeypatch.setattr(
+            export_groot,
+            "to_policy_input",
+            lambda x, visual, change=change: change(to_input(x, visual)) if visual else to_input(x, visual),
+        )
+        assert torch.equal(recipe._images(*frame)[0], pixels)
+
+
 def test_a_subclass_sets_the_bfloat16_tolerance(checkpoint, tmp_path):
     class LooserRecipe(GrootExportRecipe):
         bfloat16_tolerance = 0.2

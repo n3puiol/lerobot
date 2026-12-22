@@ -947,6 +947,13 @@ def test_evo1_batched_pixel_values_shape_and_zero_padding():
     )
 
 
+def test_evo1_cuts_an_image_to_its_levels_where_a_division_by_255_rounds_down():
+    levels = torch.arange(256.0).reshape(1, 1, 16, 16)
+    # A rounding step below each level, and most of the way to the next one.
+    for image in (torch.nextafter(levels / 255, torch.zeros(())), (levels + 0.9) / 255):
+        torch.testing.assert_close(internvl3_embedder._batched_resize_01(image, 16) * 255, levels)
+
+
 def test_internvl3_embedder_loads_default_rope_that_matches_dynamic_and_exports(monkeypatch):
     transformers = pytest.importorskip("transformers")
     from transformers.models.qwen2.modeling_qwen2 import Qwen2RotaryEmbedding
