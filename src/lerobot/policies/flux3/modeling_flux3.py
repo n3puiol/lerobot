@@ -319,12 +319,12 @@ class Flux3Policy(PreTrainedPolicy):
     # ------------------------------------------------------------------ batch helpers
     def _flip(self, x: Tensor) -> Tensor:
         """``x -> 1 - x`` on the configured gripper dims (last axis). Self-inverse."""
-        dims = list(self.config.gripper_flip_dims)
+        dims = {dim % x.shape[-1] for dim in self.config.gripper_flip_dims}
         if not dims:
             return x
-        x = x.clone()
-        x[..., dims] = 1.0 - x[..., dims]
-        return x
+        # OpenVINO 2026.5.1 cannot convert `x[..., dims] = 1.0 - x[..., dims]` when it writes one value.
+        flipped = torch.tensor([dim in dims for dim in range(x.shape[-1])], device=x.device)
+        return torch.where(flipped, 1.0 - x, x)
 
     def _cameras(self, batch: dict[str, Any]) -> Tensor:
         """Stack the configured cameras: ``(B, n_cams, T, 3, H, W)`` (``T = 1`` for single frames)."""
