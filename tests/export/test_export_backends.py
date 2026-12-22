@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Each policy exported with XNNPACK, ExecuTorch's CUDA backend and TensorRT, end to end on tiny checkpoints.
+"""Each policy exported with XNNPACK, OpenVINO, ExecuTorch's CUDA backend and TensorRT, end to end on tiny checkpoints.
 
 The export passes only when the bundle reproduces the PyTorch policy's test case. Then each program must run where
 its backend runs it, and `lerobot-rollout --bundle.path` must drive a robot with the bundle without PyTorch.
@@ -37,7 +37,11 @@ from tests.export.test_export_history import DIFFUSERS, TRANSFORMERS, diffusion_
 from tests.torch_free import assert_runs_without_torch
 
 TASK = "pick up the cube"
-DELEGATES = {"executorch_xnnpack": "XnnpackBackend", "executorch_cuda": "CudaBackend"}
+DELEGATES = {
+    "executorch_xnnpack": "XnnpackBackend",
+    "executorch_openvino": "OpenvinoBackend",
+    "executorch_cuda": "CudaBackend",
+}
 
 
 def _release(package: str) -> tuple[int, ...]:
@@ -53,9 +57,15 @@ TENSORRT_TINY_CONCAT = pytest.mark.skipif(
     reason="TensorRT 11.4.0.106 cannot build an engine for the tiny policy's concatenations (Myelin "
     f"CHECK(def_tactic_desc) failed), which the full-size policy builds ({INSTALLED})",
 )
+OPENVINO_TINY_ENCODER = pytest.mark.skipif(
+    _release("openvino") <= (2026, 5, 1),
+    reason="OpenVINO 2026.5.1 crashes while it compiles the tiny policy's image encoder, which the full-size "
+    f"policy compiles ({INSTALLED})",
+)
 KNOWN_BUGS = {
     ("pi0", "executorch_tensorrt"): (TENSORRT_TINY_CONCAT,),
     ("pi05", "executorch_tensorrt"): (TENSORRT_TINY_CONCAT,),
+    ("diffusion", "executorch_openvino"): (OPENVINO_TINY_ENCODER,),
 }
 
 

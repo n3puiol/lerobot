@@ -185,12 +185,12 @@ needs_executorch_vulkan = pytest.mark.skipif(
     reason=f"needs ExecuTorch 1.6 built with Vulkan, PyTorch 2.15 and a Vulkan device ({INSTALLED})",
 )
 
-# The mark of each backend the end-to-end tests export with. Core ML and MLX export only on a Mac, and
-# OpenVINO runs only some of them (pytorch/executorch#24325). QNN and Vulkan fail some of them (see
-# the docs), and VGF, through Arm's emulation layer when no Arm GPU is present, runs some too slowly for the
-# rollout test, so test_export.py tests the three on a small model.
+# The mark of each backend the end-to-end tests export with. Core ML and MLX export only on a Mac. QNN and
+# Vulkan fail some of them (see the docs), and VGF, through Arm's emulation layer when no Arm GPU is present, runs
+# some too slowly for the rollout test, so test_export.py tests the three on a small model.
 BACKENDS = {
     "executorch_xnnpack": needs_executorch,
+    "executorch_openvino": needs_executorch_openvino,
     "executorch_cuda": needs_executorch_cuda,
     "executorch_tensorrt": needs_executorch_tensorrt,
 }
