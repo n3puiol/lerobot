@@ -37,6 +37,7 @@ class ExecuTorchVulkanConfig(ExecuTorchConfig):
     """
 
     device = "cpu"
+    bfloat16 = False
     # ExecuTorch's package on PyPI cannot run Vulkan programs, so the install hints name no package for it.
     packages = ()
 

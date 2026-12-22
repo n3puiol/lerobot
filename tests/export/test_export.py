@@ -36,6 +36,7 @@ import pytest
 import torch
 from safetensors.numpy import load_file, save_file
 from torch.export.graph_signature import InputKind
+from torch.utils._pytree import tree_leaves
 
 from lerobot.bundle.engine import BundleEngine
 from lerobot.bundle.manifest import CONSTANTS, NOISE, POLICY_CONFIG, TEST_CASE, Bundle, ProgramRun
@@ -1245,6 +1246,43 @@ def test_the_compile_step_removes_the_traced_part_before_the_backend_writes_its_
     assert traced == [False]
 
 
+@pytest.mark.parametrize(
+    "backend", ["executorch_coreml", "executorch_vgf", "executorch_vulkan", "executorch_xnnpack"]
+)
+def test_only_a_backend_without_bfloat16_gets_a_bfloat16_part_in_float32(backend, tmp_path, monkeypatch):
+    class Half(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = torch.nn.Linear(4, 4)
+            self.register_buffer("scale", torch.rand(2), persistent=False)
+
+        def forward(self, x):
+            a, b = self.linear(x).chunk(2, dim=-1)
+            # Each branch is a graph of its own.
+            return torch.cond(x[0, 0] > 0, lambda a: (a * self.scale).to(torch.bfloat16), torch.neg, (a,)) + b
+
+    part, x = Half().bfloat16(), torch.randn(3, 4, dtype=torch.bfloat16)
+    with torch.no_grad():
+        torch.export.save(torch.export.export(part, (x,)), tmp_path / "part.pt2")
+        ProgramCheck((x,), (part(x),), [(0.1, 0.1)]).save(tmp_path / "part.check.safetensors")
+    # What the backend says, without the compiler and the hardware that using it needs.
+    monkeypatch.setattr(TorchTestBackend, "bfloat16", ExportBackendConfig.get_choice_class(backend).bfloat16)
+
+    def compile(self, program, path):
+        # Traces the program again, as a compiler does.
+        torch.export.save(program.run_decompositions({}), path)
+
+    monkeypatch.setattr(TorchTestBackend, "compile", compile)
+    request = {"backend": {"type": "torch_test"}, "plugins": [], "path": str(tmp_path / "out.pt2")}
+    worker.compile_step({**request, "program": str(tmp_path / "part.pt2")})
+    program = torch.export.load(tmp_path / "out.pt2")
+    traced = [node.meta.get("val") for node in program.graph.nodes]
+    values = tree_leaves((traced, program.state_dict, program.constants, program.example_inputs))
+    dtypes = {value.dtype for value in values if isinstance(value, torch.Tensor)}
+    assert (torch.bfloat16 in dtypes) == (backend == "executorch_xnnpack")
+    worker.check_step({**request, "check": str(tmp_path / "part.check.safetensors"), "data": None})
+
+
 def compile_part(tmp_path, quantize):
     with torch.no_grad():
         program = torch.export.export(torch.nn.Linear(2, 2), (torch.zeros(1, 2),))
@@ -2014,8 +2052,7 @@ def test_executorch_vgf_compiles_a_program_that_vulkan_runs(tmp_path):
 
 
 @needs_executorch_vgf
-@pytest.mark.parametrize("bfloat16", [False, True])
-def test_executorch_vgf_lowers_bfloat16_parts_only_when_asked(bfloat16, tmp_path):
+def test_executorch_vgf_lowers_bfloat16_parts_when_asked(tmp_path):
     from executorch.runtime import Runtime
 
     from lerobot.export.backends.executorch_vgf import ExecuTorchVGFConfig
@@ -2025,9 +2062,9 @@ def test_executorch_vgf_lowers_bfloat16_parts_only_when_asked(bfloat16, tmp_path
     x = torch.randn(3, 4, dtype=torch.bfloat16)
     path = tmp_path / "model.pte"
     with torch.no_grad():
-        ExecuTorchVGFConfig(bfloat16=bfloat16).compile(torch.export.export(model, (x,)), path)
+        ExecuTorchVGFConfig(bfloat16=True).compile(torch.export.export(model, (x,)), path)
         expected = model(x)
-    assert (b"VgfBackend" in path.read_bytes()) == bfloat16
+    assert b"VgfBackend" in path.read_bytes()
     (actual,) = Runtime.get().load_program(path).load_method("forward").execute([x])
     # ExecuTorch's own tensor, since the tests load ExecuTorch as a bundle does (see conftest.py).
     torch.testing.assert_close(torch.from_dlpack(actual), expected, rtol=2e-2, atol=2e-2)

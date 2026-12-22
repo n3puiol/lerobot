@@ -37,6 +37,7 @@ import draccus
 import torch
 from safetensors import safe_open
 from torch import Tensor, nn
+from torch.utils._pytree import tree_map
 
 from lerobot.bundle import (
     NOISE,
@@ -459,9 +460,10 @@ def compile_step(request: dict[str, Any]) -> dict[str, Any]:
         # Lowering needs no autograd, and some of ExecuTorch's passes fail when it records them (complex views).
         with torch.no_grad():
             # The trace step of this export wrote the program.
+            program = _load_traced(Path(request["program"]))
             options = request.get("compile_options")
             data = backend.compile(
-                _load_traced(Path(request["program"])),
+                program if backend.bfloat16 else _float32_program(program),
                 path,
                 **({"compile_options": options} if options else {}),
             )
@@ -483,6 +485,28 @@ def _load_traced(path: Path) -> torch.export.ExportedProgram:
     return program
 
 
+def _float32_program(program: torch.export.ExportedProgram) -> torch.export.ExportedProgram:
+    """Turn `program` from bfloat16 to float32, since its backend would leave bfloat16 to slow CPU kernels."""
+    for tensors in (program.state_dict, program.constants):
+        for name, x in tensors.items():
+            tensors[name] = _float32(x)
+    program.example_inputs = tree_map(_float32, program.example_inputs)
+    for module in program.graph_module.modules():
+        if isinstance(module, torch.fx.GraphModule):
+            for node in module.graph.nodes:
+                node.args, node.kwargs = tree_map(_float32, (node.args, node.kwargs))
+                node.meta["val"] = tree_map(_float32, node.meta.get("val"))
+    program.graph_module.recompile()
+    return program
+
+
+def _float32(x: Any) -> Any:
+    """A bfloat16 tensor, or the dtype itself, in float32, and anything else as it is."""
+    if isinstance(x, Tensor) and x.dtype == torch.bfloat16:
+        return nn.Parameter(x.float(), requires_grad=False) if isinstance(x, nn.Parameter) else x.float()
+    return torch.float32 if x is torch.bfloat16 else x
+
+
 def check_step(request: dict[str, Any]) -> dict[str, Any]:
     """Run the compiled program `request["path"]` on the inputs of its part's check `request["check"]`.
 
@@ -501,7 +525,8 @@ def check_step(request: dict[str, Any]) -> dict[str, Any]:
         with safe_open(request["constants"], framework="pt", device=backend.device) as file:
             for name, dtype in request["weights"]:
                 weights.append(file.get_tensor(name).view(getattr(torch, dtype)))
-    outputs = backend.run(path, data, (*check.inputs, *weights))
+    inputs = check.inputs if backend.bfloat16 else map(_float32, check.inputs)
+    outputs = backend.run(path, data, (*inputs, *weights))
     if failures := check.failures(path.stem, outputs):
         raise RuntimeError(
             f"The compiled {path.stem} program computes something else than PyTorch on its own inputs, by more "

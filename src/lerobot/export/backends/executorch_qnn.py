@@ -45,6 +45,7 @@ class ExecuTorchQNNConfig(ExecuTorchConfig):
     """
 
     device = "cpu"
+    # `bfloat16` stays True: the NPU would compute float32 in float16, in which SmolVLA fails its check.
 
     soc: str | None = None
     """The Snapdragon chip the programs run on, such as `SM8650` (Snapdragon 8 Gen 3) or `QCS9100`; a wrong

@@ -109,6 +109,11 @@ class ExportBackendConfig(draccus.ChoiceRegistry, abc.ABC):
         return self
 
     @property
+    def bfloat16(self) -> bool:
+        """Whether the backend takes bfloat16 programs. One that does not gets them in float32."""
+        return True
+
+    @property
     def type(self) -> str:
         """The `--backend.type` name of this backend."""
         return self.get_choice_name(self.__class__)

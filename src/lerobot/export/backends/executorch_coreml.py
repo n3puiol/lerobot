@@ -39,6 +39,7 @@ class ExecuTorchCoreMLConfig(ExecuTorchConfig):
     """
 
     device = "cpu"
+    bfloat16 = False
 
     compute_units: Literal["all", "cpu_only", "cpu_and_gpu", "cpu_and_ne"] = "all"
     """The hardware Core ML may use: `all`, `cpu_only`, `cpu_and_gpu` or `cpu_and_ne` (the CPU and the Neural

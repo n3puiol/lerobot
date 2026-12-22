@@ -44,8 +44,8 @@ class ExecuTorchVGFConfig(ExecuTorchConfig):
     packages = (EXPORT_EXTRA, "executorch[vgf]")
 
     bfloat16: bool = False
-    """Also lower a policy's bfloat16 parts with TOSA's bf16 extension, which is optional in TOSA, so a GPU
-    may not run it. Without it they stay on the CPU."""
+    """Compute a policy's bfloat16 parts in bfloat16 with TOSA's bf16 extension, which is optional in TOSA, so a
+    GPU may not run it. Without it they compute in float32."""
 
     def __post_init__(self) -> None:
         """Refuse to export where ExecuTorch cannot compile or run VGF programs, before anything is traced."""
