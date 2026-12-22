@@ -103,7 +103,10 @@ class LongWAMObservations(ObservationProcessorStep):
                     image.mul(255).round().to(torch.uint8), resized_height, resized_width
                 )
                 frames = frames[..., top : top + height, left : left + width]
-                observation[key] = frames.to(getattr(torch, self.image_dtype)).mul(2 / 255).sub(1)
+                # Released inference rounds to `image_dtype` after each step. Round with casts: ExecuTorch also rounds
+                # 2 / 255 to the dtype of the tensor it multiplies, and XNNPACK can skip a rounding.
+                dtype = getattr(torch, self.image_dtype)
+                observation[key] = frames.float().mul(2 / 255).to(dtype).float().sub(1).to(dtype)
                 continue
             image = image.reshape(-1, *image.shape[-3:]).float()
             image = functional.interpolate(

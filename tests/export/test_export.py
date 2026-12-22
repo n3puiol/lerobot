@@ -1110,6 +1110,26 @@ def test_executorch_xnnpack_takes_the_linear_layers_of_a_bfloat16_program(tmp_pa
     torch.testing.assert_close(torch.from_dlpack(actual), expected, rtol=2e-2, atol=2e-2)
 
 
+@needs_executorch
+def test_executorch_xnnpack_prepares_long_wam_frames_with_the_same_bfloat16_pixels(tmp_path):
+    from lerobot.bundle.executorch import ExecuTorchProgram
+    from lerobot.export.backends.executorch_xnnpack import ExecuTorchXNNPACKConfig
+    from lerobot.policies.longwam.processor_longwam import LongWAMObservations
+
+    class Prepare(torch.nn.Module):
+        def forward(self, image):
+            observation = {"camera": image.float() / 255, OBS_STATE: torch.zeros(1)}
+            step = LongWAMObservations(("camera",), (16, 16), "bfloat16")
+            return step.observation(observation)["camera"].float()
+
+    image = torch.arange(256, dtype=torch.uint8).repeat(3).view(1, 3, 16, 16)
+    path = tmp_path / "prepare.pte"
+    ExecuTorchXNNPACKConfig().compile(torch.export.export(Prepare(), (image,)), path)
+    program = ExecuTorchProgram(path)
+    (actual,) = program(image.numpy())
+    np.testing.assert_array_equal(program.to_numpy(actual), Prepare()(image).numpy())
+
+
 EXPORT_WITHOUT_TORCH = """
 import sys
 import tempfile
