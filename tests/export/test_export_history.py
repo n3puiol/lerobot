@@ -33,7 +33,7 @@ from lerobot.bundle.engine import BundleEngine
 from lerobot.bundle.manifest import NOISE, Bundle, ProgramRun
 from lerobot.configs import PreTrainedConfig
 from lerobot.configs.types import FeatureType, PolicyFeature
-from lerobot.export import worker
+from lerobot.export import FLOAT32_TOLERANCE, worker
 from lerobot.export.recipe import ReplayDraws, frame_shapes
 from lerobot.inference.sync import SyncInferenceEngine
 from lerobot.policies import make_pre_post_processors
@@ -293,15 +293,16 @@ def longwam_program_holds_no_weight_it_does_not_run(
 class Checkpoint:
     """A tiny checkpoint that `save` writes into a folder, and how its bundle plays.
 
-    The bundle is exported for `task` with each of `backends`, and plays `ticks` frames, reset with the
-    policy at the tick `reset_at`. `plugins` make the policy tiny in the export's own processes, as `tiny` does
-    in this one. `programs` are the bundle's program names, if checked, and `check` checks what else it holds
-    or plays.
+    The bundle is exported for `task` with each of `backends` and `args`, and plays `ticks` frames, reset with
+    the policy at the tick `reset_at`. `plugins` make the policy tiny in the export's own processes, as `tiny`
+    does in this one. `programs` are the bundle's program names, if checked, and `check` checks what else it
+    holds or plays.
     """
 
     save: Callable[[Path], object]
     backends: tuple[str, ...] = ("torch_test", "executorch_xnnpack", "executorch_tensorrt")
     task: str = TASK
+    args: tuple[str, ...] = ()
     ticks: int = 24
     reset_at: int | None = None
     plugins: tuple[str, ...] = ()
@@ -381,6 +382,8 @@ CHECKPOINTS = {
         tiny_lingbot_va.save_checkpoint,
         ("torch_test", "executorch_xnnpack"),
         task=tiny_lingbot_va.TASK,
+        # Its two layers do not amplify rounding, which its recipe's tolerance allows for.
+        args=(f"--tolerance={FLOAT32_TOLERANCE}",),
         ticks=48,
         reset_at=36,
         check=lingbot_va_programs_hold_one_copy_of_their_weights,
@@ -487,6 +490,7 @@ def test_bundle_plays_like_the_pytorch_policy_over_many_ticks(name, backend, tmp
             f"--policy.path={path}",
             f"--output_dir={tmp_path / 'b'}",
             f"--task={checkpoint.task}",
+            *checkpoint.args,
         ]
     )
     bundle = Bundle.read(tmp_path / "b")

@@ -585,6 +585,11 @@ class LingBotVAExportRecipe(ActionChunkRecipe):
     # its own, and the test case only catches a bundle that runs them wrong: lost feedback, swapped keys and values
     # or a zeroed output moved the actions by 1.9.
     bfloat16_tolerance = 1.0
+    # The same steps can amplify float32's rounding: another thread count moved eager PyTorch's actions by 2.8e-5 on
+    # the test case and by 2.0e-2 on the other random inputs the parts are checked on, and added random rounding of
+    # about XNNPACK's size by up to 5.7e-2 there. A stale token in the KV cache or swapped cameras moved them by
+    # 0.16 or more. A 1% scale error in one of the 30 blocks can pass: 7.0e-2 and 9.1e-2 in two of them.
+    float32_tolerance = 0.1
     policy: LingBotVAPolicy
 
     def __init__(

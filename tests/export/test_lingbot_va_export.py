@@ -22,6 +22,7 @@ import torch
 pytest.importorskip("diffusers")
 pytest.importorskip("transformers")
 
+from lerobot.export import FLOAT32_TOLERANCE  # noqa: E402
 from lerobot.policies.lingbot_va import export_lingbot_va  # noqa: E402
 from lerobot.policies.lingbot_va.configuration_lingbot_va import LingBotVAConfig  # noqa: E402
 from lerobot.policies.lingbot_va.export_lingbot_va import VALID, LingBotVAExportRecipe  # noqa: E402
@@ -44,8 +45,8 @@ def test_export_refuses_what_it_does_not_run(change, message):
         LingBotVAExportRecipe(SimpleNamespace(config=config), None, None, None)
 
 
-def make_recipe(path, **changes) -> LingBotVAExportRecipe:
-    """The recipe for the tiny checkpoint saved into `path`, with its config changed as given."""
+def make_recipe(path, tolerance=None, **changes) -> LingBotVAExportRecipe:
+    """The recipe for the tiny checkpoint saved into `path`, with its config and `--tolerance` as given."""
     from lerobot.configs import PreTrainedConfig
     from lerobot.policies.factory import make_pre_post_processors
     from lerobot.policies.lingbot_va.modeling_lingbot_va import LingBotVAPolicy
@@ -57,26 +58,34 @@ def make_recipe(path, **changes) -> LingBotVAExportRecipe:
     policy = LingBotVAPolicy.from_pretrained(path, config=config).eval()
     preprocessor, postprocessor = make_pre_post_processors(config, pretrained_path=str(path))
     cfg = export_config(tiny_lingbot_va.TASK)
+    cfg.tolerance = tolerance
     return LingBotVAExportRecipe(policy, preprocessor, postprocessor, cfg)
 
 
 def test_parts_play_like_the_policy_with_a_single_video_pass(tmp_path):
-    # In float32 the parts are held to 2e-05 of the policy's actions; with one pass no run steps the video.
-    parts = [part.name for part in make_recipe(tmp_path / "checkpoint", video_exec_step=1).parts()]
-    assert "video_out" not in parts
+    # The tiny checkpoint does not amplify rounding as the 5B one does. With one pass no run steps the video.
+    recipe = make_recipe(tmp_path / "checkpoint", FLOAT32_TOLERANCE, video_exec_step=1)
+    assert "video_out" not in [part.name for part in recipe.parts()]
 
 
-def test_export_refuses_parts_that_play_other_actions_than_the_policy(tmp_path, monkeypatch):
+# In normalized action units: how far another thread count alone moved the 5B checkpoint's actions, and ten
+# percent more than the recipe's float32 tolerance.
+@pytest.mark.parametrize(("drift", "passes"), [(2.0e-2, True), (0.11, False)])
+def test_float32_parts_are_held_to_the_recipes_tolerance(tmp_path, monkeypatch, drift, passes):
     recipe = make_recipe(tmp_path / "checkpoint")
+    offset = drift * torch.from_numpy(recipe.test_case().action_scale)
     forward = export_lingbot_va._Actions.forward
 
     def drifted(self, executed):
         actions, executed = forward(self, executed)
-        return actions + 1e-3, executed
+        return actions + offset, executed
 
     monkeypatch.setattr(export_lingbot_va._Actions, "forward", drifted)
-    with pytest.raises(ValueError, match="play other actions than the policy itself"):
-        list(recipe.parts())
+    if passes:
+        assert list(recipe.parts())
+    else:
+        with pytest.raises(ValueError, match="play other actions than the policy itself"):
+            list(recipe.parts())
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
