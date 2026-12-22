@@ -128,6 +128,7 @@ def test_to_device_async_gives_the_values_of_to() -> None:
         assert back.data_ptr() == got.data_ptr()
 
 
+@pytest.mark.skipif(not torch.backends.cuda.is_built(), reason="needs a PyTorch build with CUDA support")
 def test_to_device_async_exports_as_a_plain_copy() -> None:
     """torch.export runs fake tensors, which cannot be pinned: the copy to a GPU is a plain `.to`."""
 
