@@ -1837,6 +1837,23 @@ def test_executorch_openvino_compiles_a_program_that_openvino_runs(tmp_path):
     _runs_like_pytorch(ExecuTorchOpenVINOConfig(), b"OpenvinoBackend", 1e-5, tmp_path)
 
 
+class _Attention(torch.nn.Module):
+    def forward(self, x):
+        x = x.unflatten(-1, (4, 8)).transpose(1, 2)
+        return torch.nn.functional.scaled_dot_product_attention(x, x, x).transpose(1, 2).flatten(2)
+
+
+@needs_executorch_openvino
+def test_executorch_openvino_stores_no_tensor_as_large_as_the_attention_weights(tmp_path):
+    from lerobot.export.backends.executorch_openvino import ExecuTorchOpenVINOConfig
+
+    path = tmp_path / "model.pte"
+    program = torch.export.export(_Attention(), (torch.randn(1, 512, 32),))
+    ExecuTorchOpenVINOConfig().compile(program, path)
+    # 4 heads of 512 by 512 float32 weights are 4 MiB.
+    assert path.stat().st_size < 2**20
+
+
 @needs_executorch_qnn
 def test_executorch_qnn_compiles_a_program_that_qnn_runs(tmp_path):
     from lerobot.export.backends.executorch_qnn import ExecuTorchQNNConfig

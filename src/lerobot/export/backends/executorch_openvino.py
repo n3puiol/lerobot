@@ -52,4 +52,9 @@ class ExecuTorchOpenVINOConfig(ExecuTorchConfig):
         from executorch.backends.openvino.partitioner import OpenvinoPartitioner
         from executorch.exir.backend.compile_spec_schema import CompileSpec
 
-        lower(program, OpenvinoPartitioner([CompileSpec("device", b"CPU")]), path)
+        from ._unmasked_attention import decompose_unmasked_attention
+
+        # PyTorch's own decomposition of attention makes zeros of the attention weights' shape, for rows that hide
+        # every key. OpenVINO stores them in the program once per call, 218 GiB for FLUX.3.
+        partitioner = OpenvinoPartitioner([CompileSpec("device", b"CPU")])
+        lower(program, partitioner, path, transform=decompose_unmasked_attention)
