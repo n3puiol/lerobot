@@ -48,7 +48,12 @@ from lerobot.policies.act.configuration_act import ACTConfig
 from lerobot.policies.act.modeling_act import ACTPolicy
 from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig
-from lerobot.processor import NormalizerProcessorStep, ProcessorStep, TransitionKey
+from lerobot.processor import (
+    NormalizerProcessorStep,
+    ProcessorStep,
+    RenameObservationsProcessorStep,
+    TransitionKey,
+)
 from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
 from tests.export.tiny_act import IMAGE, act_config, act_stats
 
@@ -401,6 +406,41 @@ def test_recipe_does_not_ask_the_dataset_for_empty_camera_slots():
     for given in (metadata, None):
         features = robot_features(config, SimpleNamespace(steps=[]), given)
         assert frame_shapes(features) == {IMAGE: (32, 32, 3), OBS_STATE: (3,)}, given
+
+
+def test_recipe_leaves_out_a_pretrained_camera_the_dataset_lacks(caplog):
+    wrist, spare = f"{OBS_IMAGES}.camera2", f"{OBS_IMAGES}.camera3"
+    config = SmolVLAConfig(
+        input_features={
+            IMAGE: PolicyFeature(type=FeatureType.VISUAL, shape=(3, 32, 32)),
+            wrist: PolicyFeature(type=FeatureType.VISUAL, shape=(3, 32, 32)),
+            spare: PolicyFeature(type=FeatureType.VISUAL, shape=(3, 32, 32)),
+            OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(32,)),
+        },
+        output_features={ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(3,))},
+    )
+    recorded = f"{OBS_IMAGES}.wrist camera"
+    preprocessor = SimpleNamespace(steps=[RenameObservationsProcessorStep(rename_map={recorded: wrist})])
+    metadata = SimpleNamespace(
+        features={
+            IMAGE: {"dtype": "video", "shape": (48, 64, 3), "names": ["height", "width", "channels"]},
+            recorded: {"dtype": "video", "shape": (48, 64, 3), "names": ["height", "width", "channels"]},
+            OBS_STATE: {"dtype": "float32", "shape": (6,), "names": None},
+        },
+    )
+    with caplog.at_level("WARNING"):
+        features = robot_features(config, preprocessor, metadata)
+    assert frame_shapes(features) == {IMAGE: (48, 64, 3), recorded: (48, 64, 3), OBS_STATE: (6,)}
+    assert spare in caplog.text
+
+
+def test_recipe_refuses_a_dataset_without_the_state_the_policy_reads():
+    config = act_config()
+    metadata = SimpleNamespace(
+        features={IMAGE: {"dtype": "video", "shape": (32, 32, 3), "names": ["height", "width", "channels"]}},
+    )
+    with pytest.raises(ValueError, match="gives nothing the policy reads"):
+        robot_features(config, SimpleNamespace(steps=[]), metadata)
 
 
 def test_a_strict_load_refuses_a_peft_adapter_that_lacks_a_weight(tmp_path):
