@@ -39,6 +39,11 @@ if TYPE_CHECKING:
 class Evo1ExportRecipe(ActionChunkRecipe):
     """[`ActionChunkRecipe`] for EVO1, whose program takes standard normal noise."""
 
+    # The embedder rounds its resized images to uint8 levels, and float32 rounding alone picks the level of a
+    # value halfway between two. On evo1_libero, one rounding step in those images moved eager PyTorch's
+    # actions by up to 9.7e-4.
+    float32_tolerance = 1e-3
+
     def __init__(
         self,
         policy: PreTrainedPolicy,
