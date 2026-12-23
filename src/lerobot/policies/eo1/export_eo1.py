@@ -52,6 +52,9 @@ class EO1ExportRecipe(VisionGridRecipe):
 
     # EO-1 runs ten bfloat16 denoising steps.
     bfloat16_tolerance = BFLOAT16_STEPS_TOLERANCE
+    # ExecuTorch's Vulkan backend adds up the terms of a matrix product one after another, which rounds more
+    # than PyTorch's order. That order in eager PyTorch moved the actions of eo1-base by up to 4.9e-4.
+    float32_tolerance = 1e-3
 
     def program_preprocessor(self) -> PolicyProcessorPipeline:
         """The saved preprocessor with its processor step wrapped in [`FixedPromptStep`]."""
