@@ -1843,13 +1843,17 @@ class _Attention(torch.nn.Module):
         return torch.nn.functional.scaled_dot_product_attention(x, x, x).transpose(1, 2).flatten(2)
 
 
-@needs_executorch_openvino
-def test_executorch_openvino_stores_no_tensor_as_large_as_the_attention_weights(tmp_path):
-    from lerobot.export.backends.executorch_openvino import ExecuTorchOpenVINOConfig
-
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("executorch_openvino", marks=needs_executorch_openvino),
+        pytest.param("executorch_vgf", marks=needs_executorch_vgf),
+    ],
+)
+def test_a_program_holds_no_tensor_as_large_as_the_attention_weights(backend, tmp_path):
     path = tmp_path / "model.pte"
     program = torch.export.export(_Attention(), (torch.randn(1, 512, 32),))
-    ExecuTorchOpenVINOConfig().compile(program, path)
+    ExportBackendConfig.get_choice_class(backend)().compile(program, path)
     # 4 heads of 512 by 512 float32 weights are 4 MiB.
     assert path.stat().st_size < 2**20
 
@@ -2114,6 +2118,18 @@ def test_executorch_vulkan_lowers_to_float16_only_when_asked(tmp_path, monkeypat
     assert all(b"VulkanBackend" in data for data in compiled.values())
     # The weights take most of the program, and in float16 half the bytes.
     assert len(compiled["float16"]) < 0.75 * len(compiled["float32"])
+
+
+@needs_executorch
+def test_executorch_vulkan_computes_no_guard_for_attention_without_a_mask(tmp_path):
+    from lerobot.export.backends.executorch_vulkan import ExecuTorchVulkanConfig
+
+    path = tmp_path / "model.pte"
+    program = torch.export.export(_Attention(), (torch.randn(1, 8, 32),))
+    # Its compile step alone: ExecuTorch's package lowers to Vulkan but cannot run the programs.
+    ExecuTorchVulkanConfig.compile(SimpleNamespace(compute_precision="float32"), program, path)
+    assert b"aten._softmax" in path.read_bytes()
+    assert b"aten.where" not in path.read_bytes()
 
 
 @needs_executorch_vulkan

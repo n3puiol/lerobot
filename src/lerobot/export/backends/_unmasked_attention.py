@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Decompose SDPA calls that hide no key into matrix products and a softmax, for XNNPACK and OpenVINO."""
+"""Decompose SDPA that hides no key into matrix products and a softmax, without a guard for hidden rows."""
 
 import torch
 from torch import Tensor

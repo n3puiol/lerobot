@@ -68,4 +68,9 @@ class ExecuTorchVulkanConfig(ExecuTorchConfig):
         """Lower `program` to Vulkan and save it as an ExecuTorch program."""
         from executorch.backends.vulkan.partitioner.vulkan_partitioner import VulkanPartitioner
 
-        lower(program, VulkanPartitioner({"force_fp16": self.compute_precision == "float16"}), path)
+        from ._unmasked_attention import decompose_unmasked_attention
+
+        # PyTorch's own decomposition of attention also guards rows that hide every key. Vulkan would compute that
+        # guard in every call, on tensors of the attention weights' shape.
+        partitioner = VulkanPartitioner({"force_fp16": self.compute_precision == "float16"})
+        lower(program, partitioner, path, transform=decompose_unmasked_attention)

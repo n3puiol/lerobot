@@ -93,5 +93,9 @@ class ExecuTorchVGFConfig(ExecuTorchConfig):
         """Lower `program` to VGF and save it as an ExecuTorch program."""
         from executorch.backends.arm.vgf import VgfCompileSpec, VgfPartitioner
 
+        from ._unmasked_attention import decompose_unmasked_attention
+
         spec = VgfCompileSpec("TOSA-1.0+FP+bf16" if self.bfloat16 else "TOSA-1.0+FP")
-        lower(program, VgfPartitioner(spec), path)
+        # PyTorch's own decomposition of attention makes zeros of the attention weights' shape, for rows that hide
+        # every key, which the program would hold once per call.
+        lower(program, VgfPartitioner(spec), path, transform=decompose_unmasked_attention)
